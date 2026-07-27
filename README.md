@@ -2,9 +2,15 @@
 
 [![test](https://github.com/tmchow/gh-smart-clone/actions/workflows/test.yml/badge.svg)](https://github.com/tmchow/gh-smart-clone/actions/workflows/test.yml)
 
-`gh-smart-clone` is a GitHub CLI extension that clones repositories into a
-predictable `owner/repo` directory layout, with explicit modes for first-party
-work, external OSS inspection, and OSS contribution forks.
+<p align="center">
+  <img src="assets/gh-smart-clone-header.png" alt="gh-smart-clone" width="800">
+</p>
+
+`gh-smart-clone` is a GitHub CLI extension that encodes a canonical local
+workspace layout for GitHub repositories. Paths answer project identity and
+workspace relationship; remotes and optional local git identity answer push,
+pull, and authorship. Humans and AI agents can read those facts from the
+checkout without reconstructing them from memory.
 
 ```text
 tmchow/foo                         -> ~/Code/tmchow/foo
@@ -22,6 +28,70 @@ repository as `upstream`.
 Contribution mode is different: `--contribute OWNER/REPO` treats `OWNER/REPO`
 as the upstream project, creates or reuses your fork explicitly, clones the fork
 as `origin`, and configures `upstream` to the original repository.
+
+## Why this exists
+
+`gh repo clone` already clones well and sets up fork remotes. Tools like
+[`ghq`](https://github.com/x-motemen/ghq) already give deterministic
+`host/owner/repo` layouts. Owner/repo wrappers already avoid dumping clones into
+the current directory.
+
+The gap is workspace semantics: the local tree should encode what kind of work a
+checkout is, not only where the bytes live.
+
+For day-to-day navigation, a forked checkout is often easier to recognize by the
+project it contributes to:
+
+```text
+~/Code/stablyai/orca
+```
+
+even when the push remote is:
+
+```text
+origin -> github.com/tmchow/orca
+```
+
+The same idea applies to external work (`oss/`), contribution forks
+(`--contribute`), related multi-repo surfaces (`--group`), and optional local
+git identity for contribution checkouts. The filesystem becomes a small,
+shared model of the workspace—useful for people, and especially useful for
+agents that otherwise confuse project identity, fork ownership, and write
+authority.
+
+## Mental model
+
+Five concerns are kept separate on purpose:
+
+| Concern | Encoded by | Answers |
+| --- | --- | --- |
+| Project identity | `owner/repo` path segment (upstream by default for forks) | What canonical project is this? |
+| Workspace relationship | Main prefix vs `oss/` | First-party/maintained work, or external OSS? |
+| Fork ownership | Remotes (`origin` / `upstream`), not the path | Where do pushes and upstream pulls go? |
+| Logical multi-repo workspace | `--group` parent directory | Which related repos form one working surface? |
+| Git identity | Optional local `user.name` / `user.email` in contribution mode | Which author should commits use here? |
+
+Fork owner is a push mechanism, not project identity. The `oss/` root is a
+workflow boundary, not merely a tidy folder name. `--group` defines a shared
+parent directory that humans and agents can treat as one logical project root
+across multiple repositories; it does not change remotes, fork ownership, or
+local git identity.
+
+## How this differs from existing tools
+
+| Tool | What it does well | What it does not encode |
+| --- | --- | --- |
+| `git clone` | Lowest-level clone control | Destination taxonomy, fork/upstream workflow, workspace modes |
+| `gh repo clone` | GitHub auth, clone UX, fork remotes (`origin` / `upstream`) | Local path meaning: first-party vs external, upstream project placement, contribution setup |
+| [`ghq`](https://github.com/x-motemen/ghq) | Deterministic `host/owner/repo` layout across hosts | GitHub-specific workspace relationship, contribution fork placement, multi-repo group roots, contribution identity |
+| Owner/repo clone wrappers | Simple namespaced destinations under an owner | Distinction between inspection and contribution, explicit fork creation, upstream-path contribution checkouts |
+
+`gh-smart-clone` is not a replacement for those tools. It sits on `gh repo clone`
+for cloning and remotes, prefers a GitHub-only `owner/repo` layout (no host
+segment), and adds the semantics those tools intentionally leave open: when
+work is external, when a fork may be created, where a contribution checkout
+lives, how related repos share a workspace root, and optional local identity
+for contribution work.
 
 ## Installation
 
@@ -123,8 +193,9 @@ GH_SMART_CLONE_PREFIX=~/Developer gh smart-clone tmchow/orca
 ### Grouping Related Repos
 
 Sometimes several repositories belong together even though GitHub stores them
-flat under one owner. Use `--group` to collect them under a shared
-organizational folder:
+flat under one owner. Use `--group` to place them under a shared parent
+directory that acts as a logical multi-repo workspace root—one place humans and
+AI agents can operate across related checkouts:
 
 ```sh
 gh smart-clone --group illo tmchow/illo-website
@@ -135,11 +206,10 @@ gh smart-clone --group illo tmchow/illo-characters
 # -> ~/Code/tmchow/illo/illo-characters
 ```
 
-The group is a cosmetic directory segment placed between owner and repo. The
-group folder is plain organization: it is never itself a git repository, and
-grouping never changes `origin`, `upstream`, fork ownership, or local git
-identity. Grouping is always explicit; a shared name prefix like `illo-` does
-not imply a group on its own.
+The group is a directory segment placed between owner and repo. It is never
+itself a git repository, and grouping never changes `origin`, `upstream`, fork
+ownership, or local git identity. Grouping is always explicit; a shared name
+prefix like `illo-` does not imply a group on its own.
 
 `--group` composes with every mode and accepts nested segments:
 
@@ -276,22 +346,6 @@ Forward raw `git clone` flags after `--`:
 gh smart-clone tmchow/orca -- --depth=1
 ```
 
-## Why
-
-`gh repo clone` is already good at cloning forks and setting up remotes. The
-missing piece is local filesystem taxonomy. For day-to-day navigation, a forked
-checkout is often easier to recognize by the project it contributes to:
-
-```text
-~/Code/stablyai/orca
-```
-
-even when the push remote is:
-
-```text
-origin -> github.com/tmchow/orca
-```
-
 ## Options
 
 ```text
@@ -342,7 +396,7 @@ network access.
 
 ## Prior Art
 
-This extension was inspired by:
+This extension builds on ideas from:
 
 - [`spenserblack/gh-namespace-clone`](https://github.com/spenserblack/gh-namespace-clone),
   which wraps `gh repo clone` and namespaces destinations by repository owner.
@@ -353,8 +407,9 @@ This extension was inspired by:
   `host/owner/repo` layout helped clarify why a GitHub-only workflow may prefer
   omitting the host segment.
 
-`gh-smart-clone` takes the small next step of using GitHub repository metadata
-to place contribution forks under their upstream project identity.
+`gh-smart-clone` takes the next step of using GitHub repository metadata to
+encode workspace relationship and place contribution forks under their upstream
+project identity.
 
 ## License
 
