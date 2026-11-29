@@ -1615,7 +1615,7 @@ EOF
 # gh-smart-clone shell integration (fish)
 function ${cmd_name} --description 'gh smart-clone with automatic cd'
   set -l path_file (mktemp (set -q TMPDIR; and echo \$TMPDIR; or echo /tmp)/gh-smart-clone.XXXXXX)
-  env GH_SMART_CLONE_PATH_FILE="\$path_file" command gh smart-clone \$argv
+  command env GH_SMART_CLONE_PATH_FILE="\$path_file" gh smart-clone \$argv
   set -l exit_status \$status
   if test \$exit_status -eq 0; and test -s "\$path_file"
     set -l target (cat "\$path_file")

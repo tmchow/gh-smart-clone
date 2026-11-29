@@ -1373,7 +1373,7 @@ test_scan_skips_directory_symlink_cycles_and_init_uses_command_gh() {
   fish_init="$(run_ext init --cmd gh fish)"
   assert_contains "$bash_init" "command gh smart-clone" "bash init wrapper uses command gh to avoid recursion"
   assert_contains "$zsh_init" "command gh smart-clone" "zsh init wrapper uses command gh to avoid recursion"
-  assert_contains "$fish_init" "command gh smart-clone" "fish init wrapper uses command gh to avoid recursion"
+  assert_contains "$fish_init" "command env GH_SMART_CLONE_PATH_FILE=" "fish init wrapper uses command env so gh executes externally without calling env command"
   teardown
 }
 
