@@ -36,7 +36,7 @@ create_bare_repo_with_commit "$SHARED_REMOTES/acme/widget.git"
 create_bare_repo_with_commit "$SHARED_REMOTES/tmchow/widget.git"
 
 setup() {
-  tmpdir="$(mktemp -d)"
+  tmpdir="$(cd "$(mktemp -d)" && pwd -P)"
   mkdir -p "$tmpdir/bin" "$tmpdir/home"
 
   cat >"$tmpdir/bin/gh" <<'FAKE_GH'
@@ -70,6 +70,12 @@ if [[ "${1:-}" == "repo" && "${2:-}" == "view" ]]; then
   case "$repo" in
     tmchow/foo)
       printf 'tmchow/foo|false||ADMIN|%s\n' "$archived"
+      ;;
+    tmchow/.github)
+      printf 'tmchow/.github|false||ADMIN|%s\n' "$archived"
+      ;;
+    acme/widget)
+      printf 'acme/widget|false||%s|%s\n' "$perm" "$archived"
       ;;
     EveryInc/compound-engineering-plugin)
       printf 'EveryInc/compound-engineering-plugin|false||READ|%s\n' "$archived"
@@ -968,6 +974,7 @@ test_doctor_detects_drift_and_suggests_fixes() {
   git -C "$bad_fork" init -q
   git -C "$bad_fork" remote add origin https://github.com/tmchow/claude-code.git
   git -C "$bad_fork" remote add upstream https://github.com/anthropics/claude-code.git
+  git -C "$bad_fork" config smart-clone.mode contribute
 
   # 2. Missing origin repo
   local no_origin="$tmpdir/home/Code/tmchow/orphan"
@@ -1005,6 +1012,135 @@ test_doctor_single_path_mode() {
   stdout="$(cat "$tmpdir/stdout")"
   assert_eq "0" "$status" "doctor on single healthy path exits 0"
   assert_contains "$stdout" "Checked 1 repository(ies): 1 healthy, 0 issue(s)" "doctor single path audits only that repo"
+  teardown
+}
+
+test_ssh_alias_clone_forwards_git_flags_before_url() {
+  setup
+  local dest
+  dest="$tmpdir/home/Code/oss/anthropics/claude-code"
+  git config --file "$tmpdir/gitconfig" smart-clone.sshAlias github.com-work
+  GIT_CONFIG_GLOBAL="$tmpdir/gitconfig" GH_FAKE_FORK_EXISTS=1 run_ext --contribute anthropics/claude-code -- --depth=1 >/dev/null
+  assert_eq "true" "$(git -C "$dest" rev-parse --is-inside-work-tree)" "sshAlias clone succeeds when git clone flags like --depth=1 are passed"
+  teardown
+}
+
+test_https_url_with_port_strips_port_from_host() {
+  setup
+  local out
+  out="$(run_ext --print-path https://ghe.corp.example:8443/acme/widget/pull/5)"
+  assert_eq "$tmpdir/home/Code/acme/widget" "$out" "HTTPS URL with port strips port before gh repo view"
+  teardown
+}
+
+test_different_hosts_do_not_collide_in_clone_or_locate() {
+  setup
+  # Clone enterprise repo into oss/acme/widget
+  run_ext --oss https://ghe.corp.example/acme/widget >/dev/null
+
+  # Requesting github.com/acme/widget into same destination must fail, not claim Already cloned
+  local status stderr loc_gh loc_ghe
+  status="$(run_ext_with_status --oss acme/widget)"
+  stderr="$(cat "$tmpdir/stderr")"
+  assert_eq "1" "$status" "existing GHE checkout does not satisfy github.com clone request"
+  assert_contains "$stderr" "different remote" "host mismatch refusal is explicit"
+
+  # locate must distinguish hosts
+  loc_gh="$(run_ext_with_status locate acme/widget)"
+  loc_ghe="$(run_ext locate ghe.corp.example/acme/widget)"
+  assert_eq "1" "$loc_gh" "locate acme/widget (github.com) does not match GHE checkout"
+  assert_eq "$tmpdir/home/Code/oss/acme/widget" "$loc_ghe" "locate with GHE host finds GHE checkout"
+  teardown
+}
+
+test_existing_parent_checkout_refuses_fork_clone_request() {
+  setup
+  run_ext stablyai/orca >/dev/null
+  local status stderr
+  status="$(run_ext_with_status tmchow/orca)"
+  stderr="$(cat "$tmpdir/stderr")"
+  assert_eq "1" "$status" "existing parent checkout refuses fork clone request instead of noop"
+  assert_contains "$stderr" "different remote" "parent-vs-fork mismatch error is explicit"
+  teardown
+}
+
+test_reconfigure_clears_no_push_when_protection_opted_out() {
+  setup
+  local dest json_out pushurl
+  dest="$tmpdir/home/Code/oss/anthropics/claude-code"
+  GH_FAKE_FORK_EXISTS=1 run_ext --contribute anthropics/claude-code >/dev/null
+  assert_eq "no_push" "$(git -C "$dest" config --get remote.upstream.pushurl)" "initial contribute sets no_push"
+
+  git config --file "$tmpdir/gitconfig" smart-clone.protectUpstreamPush false
+  json_out="$(GIT_CONFIG_GLOBAL="$tmpdir/gitconfig" GH_FAKE_FORK_EXISTS=1 run_ext --contribute --reconfigure --json anthropics/claude-code 2>/dev/null)"
+  pushurl="$(git -C "$dest" config --get remote.upstream.pushurl || true)"
+  assert_eq "" "$pushurl" "reconfigure with protectUpstreamPush=false clears existing no_push"
+  assert_contains "$json_out" '"upstreamPushProtected":false' "JSON reports actual unprotected state"
+  teardown
+}
+
+test_scan_finds_hidden_and_deeply_nested_checkouts() {
+  setup
+  run_ext tmchow/.github >/dev/null
+  run_ext --group .work/a/b/c/d/e/f tmchow/foo >/dev/null
+
+  local list_out loc_hidden loc_deep
+  list_out="$(run_ext list)"
+  loc_hidden="$(run_ext locate tmchow/.github)"
+  loc_deep="$(run_ext locate tmchow/foo)"
+  assert_contains "$list_out" "tmchow/.github" "list discovers hidden .github repo"
+  assert_contains "$list_out" "[group:.work/a/b/c/d/e/f]" "list discovers hidden and deeply nested groups"
+  assert_eq "$tmpdir/home/Code/tmchow/.github" "$loc_hidden" "locate finds hidden .github checkout"
+  assert_eq "$tmpdir/home/Code/tmchow/.work/a/b/c/d/e/f/foo" "$loc_deep" "locate finds deeply nested hidden-group checkout"
+  teardown
+}
+
+test_doctor_handles_relative_roots_spaces_and_preserves_settings() {
+  setup
+  local ws_root="$tmpdir/Code Work"
+  local custom_oss="$ws_root/oss"
+  local dest="$custom_oss/acme/client work/widget"
+  mkdir -p "$dest"
+  git -C "$dest" init -q
+  git -C "$dest" remote add origin https://ghe.corp.example/octo-org/my-widget.git
+  git -C "$dest" remote add upstream https://ghe.corp.example/acme/widget.git
+  git -C "$dest" remote set-url --push upstream no_push
+  git -C "$dest" config remote.upstream.gh-resolved base
+  git -C "$dest" config smart-clone.mode contribute
+  git -C "$dest" config smart-clone.host ghe.corp.example
+
+  git config --file "$tmpdir/gitconfig" smart-clone.gitEmail user@example.com
+
+  local status stdout
+  status="$(cd "$tmpdir" && GIT_CONFIG_GLOBAL="$tmpdir/gitconfig" run_ext_with_status doctor --prefix "./Code Work" "./Code Work/oss/acme/client work/widget")"
+  stdout="$(cat "$tmpdir/stdout")"
+  assert_eq "1" "$status" "doctor with relative --prefix detects drift in single-path mode"
+  assert_contains "$stdout" "[identity-mismatch]" "relative root resolves cleanly to detect contribution identity drift"
+  assert_contains "$stdout" "--oss-prefix" "repair command preserves custom --oss-prefix"
+  assert_contains "$stdout" "--group client\\ work" "repair command shell-quotes group with spaces"
+  assert_contains "$stdout" "--fork-owner octo-org" "repair command preserves fork owner"
+  assert_contains "$stdout" "--fork-name my-widget" "repair command preserves custom fork name"
+  assert_contains "$stdout" "ghe.corp.example/acme/widget" "repair command preserves Enterprise host"
+  teardown
+}
+
+test_oss_inspection_fork_is_not_treated_as_contribute() {
+  setup
+  local dest="$tmpdir/home/Code/oss/stablyai/orca"
+  run_ext --oss tmchow/orca >/dev/null
+  # Simulate gh repo clone adding upstream remote for an --oss fork inspection
+  git -C "$dest" remote add upstream https://github.com/stablyai/orca.git
+  git -C "$dest" config remote.upstream.gh-resolved base
+
+  git config --file "$tmpdir/gitconfig" smart-clone.gitEmail user@example.com
+  git config --file "$tmpdir/gitconfig" smart-clone.sshAlias github.com-work
+
+  local list_out status
+  list_out="$(GIT_CONFIG_GLOBAL="$tmpdir/gitconfig" run_ext list --oss)"
+  status="$(GIT_CONFIG_GLOBAL="$tmpdir/gitconfig" run_ext_with_status doctor "$dest")"
+  assert_contains "$list_out" "oss " "oss inspection clone of fork stays labeled oss"
+  assert_not_contains "$list_out" "contribute" "oss inspection clone of fork is not mislabeled contribute"
+  assert_eq "0" "$status" "doctor does not demand contribution identity on --oss inspection fork"
   teardown
 }
 
@@ -1093,6 +1229,14 @@ tests=(
   test_doctor_passes_on_healthy_workspace
   test_doctor_detects_drift_and_suggests_fixes
   test_doctor_single_path_mode
+  test_ssh_alias_clone_forwards_git_flags_before_url
+  test_https_url_with_port_strips_port_from_host
+  test_different_hosts_do_not_collide_in_clone_or_locate
+  test_existing_parent_checkout_refuses_fork_clone_request
+  test_reconfigure_clears_no_push_when_protection_opted_out
+  test_scan_finds_hidden_and_deeply_nested_checkouts
+  test_doctor_handles_relative_roots_spaces_and_preserves_settings
+  test_oss_inspection_fork_is_not_treated_as_contribute
   test_init_emits_valid_shell_wrappers
 )
 

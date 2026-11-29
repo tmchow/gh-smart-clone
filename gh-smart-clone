@@ -122,6 +122,23 @@ strip_trailing_slashes() {
   printf '%s\n' "$p"
 }
 
+resolve_abs_path() {
+  local p
+  p="$(strip_trailing_slashes "$(expand_tilde "$1")")"
+  if [[ -d "$p" ]]; then
+    (cd "$p" && pwd -P)
+    return 0
+  fi
+  case "$p" in
+    /*) printf '%s\n' "$p" ;;
+    *) printf '%s/%s\n' "$(pwd -P)" "${p#./}" ;;
+  esac
+}
+
+shell_quote() {
+  printf '%q' "$1"
+}
+
 validate_group() {
   local group="$1"
   [[ -n "$group" ]] || die "--group requires a non-empty value"
@@ -182,11 +199,12 @@ write_path_file() {
 
 # Normalize a repository selector (owner/repo, URL, PR/issue/tree/blob URL,
 # SSH URL, or enterprise HOST/owner/repo).
-# Outputs: <host>|<gh-selector>|<owner/repo>
+# Outputs: <host>|<gh-selector>|<owner/repo>|<explicit-host>
 normalize_repo_selector() {
   local raw="$1"
   local default_host="${GH_HOST:-github.com}"
   local host="$default_host"
+  local explicit_host="false"
   local rest=""
   local owner=""
   local repo=""
@@ -209,6 +227,8 @@ normalize_repo_selector() {
       rest="${raw#*://}"
       rest="${rest#*@}"
       host="${rest%%/*}"
+      host="${host%%:*}"
+      explicit_host="true"
       rest="${rest#*/}"
       ;;
     ssh://*)
@@ -216,18 +236,21 @@ normalize_repo_selector() {
       rest="${rest#*@}"
       host="${rest%%/*}"
       host="${host%%:*}"
+      explicit_host="true"
       rest="${rest#*/}"
       ;;
     *@*:*)
       host="${raw#*@}"
       host="${host%%:*}"
+      explicit_host="true"
       rest="${raw#*:}"
       ;;
     */*/*)
       # Could be HOST/OWNER/REPO(/...) if first segment looks like a hostname
       local first="${raw%%/*}"
       if [[ "$first" == *.* ]]; then
-        host="$first"
+        host="${first%%:*}"
+        explicit_host="true"
         rest="${raw#*/}"
       else
         rest="$raw"
@@ -238,7 +261,7 @@ normalize_repo_selector() {
       ;;
     *)
       # Let gh resolve bare repo names or fail cleanly
-      printf '%s|%s|\n' "$host" "$raw"
+      printf '%s|%s||%s\n' "$host" "$raw" "$explicit_host"
       return 0
       ;;
   esac
@@ -247,33 +270,43 @@ normalize_repo_selector() {
   owner="${rest%%/*}"
   rest="${rest#*/}"
   if [[ "$rest" == "$owner" || -z "$rest" ]]; then
-    printf '%s|%s|\n' "$host" "$raw"
+    printf '%s|%s||%s\n' "$host" "$raw" "$explicit_host"
     return 0
   fi
   repo="${rest%%/*}"
   repo="${repo%.git}"
 
   if [[ -z "$owner" || -z "$repo" ]]; then
-    printf '%s|%s|\n' "$host" "$raw"
+    printf '%s|%s||%s\n' "$host" "$raw" "$explicit_host"
     return 0
   fi
 
   local slug="$owner/$repo"
   local selector="$slug"
-  if [[ "$host" != "github.com" ]]; then
+  if ! eq_ci "$host" "github.com"; then
     selector="$host/$slug"
   fi
 
-  printf '%s|%s|%s\n' "$host" "$selector" "$slug"
+  printf '%s|%s|%s|%s\n' "$host" "$selector" "$slug" "$explicit_host"
+}
+
+# Extract host and owner/repo slug from a git remote URL (HTTPS, SSH, or SSH alias).
+# Outputs: <host>|<slug>
+remote_url_to_host_and_slug() {
+  local url="$1"
+  local parsed host slug
+  parsed="$(normalize_repo_selector "$url")"
+  IFS='|' read -r host _ slug _ <<<"$parsed"
+  printf '%s|%s\n' "$host" "$slug"
 }
 
 # Extract owner/repo slug from a git remote URL (HTTPS, SSH, or SSH alias).
 # Outputs empty string if not parseable.
 remote_url_to_slug() {
   local url="$1"
-  local parsed host selector slug
-  parsed="$(normalize_repo_selector "$url")"
-  IFS='|' read -r host selector slug <<<"$parsed"
+  local parsed slug
+  parsed="$(remote_url_to_host_and_slug "$url")"
+  IFS='|' read -r _ slug <<<"$parsed"
   printf '%s\n' "$slug"
 }
 
@@ -364,6 +397,7 @@ configure_contribution_checkout() {
   local origin_url="$3"
   local git_name="$4"
   local git_email="$5"
+  local host="${6:-github.com}"
 
   ensure_git_repo "$dest"
   remote_set "$dest" origin "$origin_url"
@@ -371,11 +405,20 @@ configure_contribution_checkout() {
 
   if protect_upstream_push_enabled; then
     git -C "$dest" remote set-url --push upstream no_push
+  else
+    local existing_pushurl
+    existing_pushurl="$(git -C "$dest" config --get remote.upstream.pushurl 2>/dev/null || true)"
+    if [[ "$existing_pushurl" == "no_push" ]]; then
+      git -C "$dest" config --unset-all remote.upstream.pushurl
+    fi
   fi
 
   if ! (cd "$dest" && gh repo set-default upstream >/dev/null 2>&1); then
     git -C "$dest" config remote.upstream.gh-resolved base
   fi
+
+  git -C "$dest" config smart-clone.mode contribute
+  git -C "$dest" config smart-clone.host "$host"
 
   if [[ -n "$git_name" ]]; then
     git -C "$dest" config user.name "$git_name"
@@ -402,27 +445,30 @@ existing_checkout_error() {
 
 check_existing_non_contribute_checkout() {
   local dest="$1"
-  local requested_repo="$2"
-  local canonical_repo="$3"
+  local expected_host="$2"
+  local requested_repo="$3"
 
   if ! git -C "$dest" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
     die "destination already exists and is not a git repository: $dest"
   fi
 
-  local existing_origin existing_upstream origin_slug upstream_slug
+  local existing_origin parsed origin_host origin_slug recorded_host cfg_ssh_alias
   existing_origin="$(git -C "$dest" config --get remote.origin.url 2>/dev/null || true)"
-  existing_upstream="$(git -C "$dest" config --get remote.upstream.url 2>/dev/null || true)"
+  recorded_host="$(git -C "$dest" config --local --get smart-clone.host 2>/dev/null || true)"
+  cfg_ssh_alias="$(git_config_get smart-clone.sshAlias)"
+  origin_host=""
   origin_slug=""
-  upstream_slug=""
   if [[ -n "$existing_origin" ]]; then
-    origin_slug="$(remote_url_to_slug "$existing_origin")"
-  fi
-  if [[ -n "$existing_upstream" ]]; then
-    upstream_slug="$(remote_url_to_slug "$existing_upstream")"
+    parsed="$(remote_url_to_host_and_slug "$existing_origin")"
+    IFS='|' read -r origin_host origin_slug <<<"$parsed"
+    if [[ -n "$cfg_ssh_alias" && -n "$origin_host" ]] && eq_ci "$origin_host" "$cfg_ssh_alias"; then
+      origin_host="${recorded_host:-github.com}"
+    fi
   fi
 
-  if { [[ -n "$origin_slug" ]] && { eq_ci "$origin_slug" "$requested_repo" || eq_ci "$origin_slug" "$canonical_repo"; }; } || \
-     { [[ -n "$upstream_slug" ]] && eq_ci "$upstream_slug" "$canonical_repo"; }; then
+  if [[ -n "$origin_slug" && -n "$origin_host" ]] && \
+     eq_ci "$origin_host" "$expected_host" && \
+     eq_ci "$origin_slug" "$requested_repo"; then
     return 0
   fi
 
@@ -629,14 +675,16 @@ SCAN_RESULTS=()
 
 scan_repos_under() {
   local dir="$1"
-  local max_depth="${2:-5}"
+  local max_depth="${2:-32}"
   local skip_dir="${3:-}"
   [[ "$max_depth" -gt 0 ]] || return 0
   [[ -d "$dir" ]] || return 0
 
-  local entry
-  for entry in "$dir"/*; do
+  local entry base
+  for entry in "$dir"/* "$dir"/.[!.]* "$dir"/..?*; do
     [[ -d "$entry" ]] || continue
+    base="$(basename "$entry")"
+    [[ "$base" != ".git" ]] || continue
     if [[ -n "$skip_dir" && "$entry" == "$skip_dir" ]]; then
       continue
     fi
@@ -677,8 +725,8 @@ parse_relative_layout() {
 
 # Inspect a single local git repo checkout (offline, read-only).
 # Sets: INFO_WORKSPACE, INFO_MODE, INFO_OWNER, INFO_GROUP, INFO_REPO,
-#       INFO_ORIGIN, INFO_UPSTREAM, INFO_ORIGIN_SLUG, INFO_UPSTREAM_SLUG,
-#       INFO_CANONICAL
+#       INFO_ORIGIN, INFO_UPSTREAM, INFO_ORIGIN_HOST, INFO_UPSTREAM_HOST,
+#       INFO_ORIGIN_SLUG, INFO_UPSTREAM_SLUG, INFO_CANONICAL, INFO_RECORDED_HOST
 inspect_local_repo() {
   local root="$1"
   local workspace="$2"
@@ -692,14 +740,20 @@ inspect_local_repo() {
 
   INFO_ORIGIN="$(git -C "$repo_path" config --get remote.origin.url 2>/dev/null || true)"
   INFO_UPSTREAM="$(git -C "$repo_path" config --get remote.upstream.url 2>/dev/null || true)"
+  INFO_RECORDED_HOST="$(git -C "$repo_path" config --local --get smart-clone.host 2>/dev/null || true)"
 
+  INFO_ORIGIN_HOST=""
+  INFO_UPSTREAM_HOST=""
   INFO_ORIGIN_SLUG=""
   INFO_UPSTREAM_SLUG=""
+  local parsed
   if [[ -n "$INFO_ORIGIN" ]]; then
-    INFO_ORIGIN_SLUG="$(remote_url_to_slug "$INFO_ORIGIN")"
+    parsed="$(remote_url_to_host_and_slug "$INFO_ORIGIN")"
+    IFS='|' read -r INFO_ORIGIN_HOST INFO_ORIGIN_SLUG <<<"$parsed"
   fi
   if [[ -n "$INFO_UPSTREAM" ]]; then
-    INFO_UPSTREAM_SLUG="$(remote_url_to_slug "$INFO_UPSTREAM")"
+    parsed="$(remote_url_to_host_and_slug "$INFO_UPSTREAM")"
+    IFS='|' read -r INFO_UPSTREAM_HOST INFO_UPSTREAM_SLUG <<<"$parsed"
   fi
 
   if [[ -n "$INFO_UPSTREAM_SLUG" ]]; then
@@ -712,15 +766,20 @@ inspect_local_repo() {
     INFO_CANONICAL="$INFO_REPO"
   fi
 
-  if [[ "$workspace" == "oss" ]]; then
-    if [[ -n "$INFO_UPSTREAM" ]]; then
-      INFO_MODE="contribute"
-    else
-      INFO_MODE="oss"
-    fi
-  else
-    INFO_MODE="first-party"
-  fi
+  local recorded_mode
+  recorded_mode="$(git -C "$repo_path" config --local --get smart-clone.mode 2>/dev/null || true)"
+  case "$recorded_mode" in
+    contribute|oss|first-party)
+      INFO_MODE="$recorded_mode"
+      ;;
+    *)
+      if [[ "$workspace" == "oss" ]]; then
+        INFO_MODE="oss"
+      else
+        INFO_MODE="first-party"
+      fi
+      ;;
+  esac
 }
 
 collect_workspace_repos() {
@@ -733,7 +792,7 @@ collect_workspace_repos() {
 
   if [[ "$scope" == "all" || "$scope" == "first-party" ]]; then
     SCAN_RESULTS=()
-    scan_repos_under "$main_root" 6 "$oss_root"
+    scan_repos_under "$main_root" 32 "$oss_root"
     if ((${#SCAN_RESULTS[@]})); then
       for repo in "${SCAN_RESULTS[@]}"; do
         WORKSPACE_ITEMS+=("first-party|$main_root|$repo")
@@ -743,7 +802,7 @@ collect_workspace_repos() {
 
   if [[ "$scope" == "all" || "$scope" == "oss" ]]; then
     SCAN_RESULTS=()
-    scan_repos_under "$oss_root" 6 ""
+    scan_repos_under "$oss_root" 32 ""
     if ((${#SCAN_RESULTS[@]})); then
       for repo in "${SCAN_RESULTS[@]}"; do
         WORKSPACE_ITEMS+=("oss|$oss_root|$repo")
@@ -820,8 +879,8 @@ cmd_list() {
     shift
   done
 
-  prefix="$(strip_trailing_slashes "$(expand_tilde "${prefix:-$(default_prefix)}")")"
-  oss_prefix="$(strip_trailing_slashes "$(expand_tilde "${oss_prefix:-$(default_oss_prefix "$prefix")}")")"
+  prefix="$(resolve_abs_path "${prefix:-$(default_prefix)}")"
+  oss_prefix="$(resolve_abs_path "${oss_prefix:-$(default_oss_prefix "$prefix")}")"
 
   collect_workspace_repos "$prefix" "$oss_prefix" "$scope"
 
@@ -944,18 +1003,21 @@ cmd_locate() {
 
   [[ -n "$query" ]] || die "locate requires a repository argument"
 
-  local parsed q_slug
+  local parsed q_host q_slug
   parsed="$(normalize_repo_selector "$query")"
-  IFS='|' read -r _ _ q_slug <<<"$parsed"
+  IFS='|' read -r q_host _ q_slug _ <<<"$parsed"
   local target="${q_slug:-$query}"
 
-  prefix="$(strip_trailing_slashes "$(expand_tilde "${prefix:-$(default_prefix)}")")"
-  oss_prefix="$(strip_trailing_slashes "$(expand_tilde "${oss_prefix:-$(default_oss_prefix "$prefix")}")")"
+  prefix="$(resolve_abs_path "${prefix:-$(default_prefix)}")"
+  oss_prefix="$(resolve_abs_path "${oss_prefix:-$(default_oss_prefix "$prefix")}")"
+
+  local cfg_ssh_alias
+  cfg_ssh_alias="$(git_config_get smart-clone.sshAlias)"
 
   collect_workspace_repos "$prefix" "$oss_prefix" "$scope"
 
   local matches=()
-  local item ws root repo_path path_slug matched
+  local item ws root repo_path path_slug matched eff_origin_host eff_upstream_host
   if ((${#WORKSPACE_ITEMS[@]})); then
     for item in "${WORKSPACE_ITEMS[@]}"; do
       IFS='|' read -r ws root repo_path <<<"$item"
@@ -965,11 +1027,17 @@ cmd_locate() {
         path_slug="$INFO_OWNER/$INFO_REPO"
       fi
 
+      eff_origin_host="$INFO_ORIGIN_HOST"
+      if [[ -n "$cfg_ssh_alias" && -n "$eff_origin_host" ]] && eq_ci "$eff_origin_host" "$cfg_ssh_alias"; then
+        eff_origin_host="${INFO_RECORDED_HOST:-${INFO_UPSTREAM_HOST:-github.com}}"
+      fi
+      eff_upstream_host="${INFO_UPSTREAM_HOST:-$INFO_RECORDED_HOST}"
+
       matched=false
       if [[ "$target" == */* ]]; then
-        if { [[ -n "$INFO_UPSTREAM_SLUG" ]] && eq_ci "$INFO_UPSTREAM_SLUG" "$target"; } || \
-           { [[ -n "$INFO_ORIGIN_SLUG" ]] && eq_ci "$INFO_ORIGIN_SLUG" "$target"; } || \
-           { [[ -n "$path_slug" ]] && eq_ci "$path_slug" "$target"; }; then
+        if { [[ -n "$INFO_UPSTREAM_SLUG" && -n "$eff_upstream_host" ]] && eq_ci "$eff_upstream_host" "$q_host" && eq_ci "$INFO_UPSTREAM_SLUG" "$target"; } || \
+           { [[ -n "$INFO_ORIGIN_SLUG" && -n "$eff_origin_host" ]] && eq_ci "$eff_origin_host" "$q_host" && eq_ci "$INFO_ORIGIN_SLUG" "$target"; } || \
+           { [[ -z "$INFO_ORIGIN_SLUG" && -z "$INFO_UPSTREAM_SLUG" && -n "$path_slug" ]] && eq_ci "$path_slug" "$target"; }; then
           matched=true
         fi
       else
@@ -1058,6 +1126,7 @@ audit_repo() {
   local cfg_git_name="$5"
   local cfg_git_email="$6"
   local protect_push="$7"
+  local default_oss_root="$8"
 
   inspect_local_repo "$root" "$ws" "$repo_path"
 
@@ -1065,58 +1134,88 @@ audit_repo() {
   AUDIT_FINDING_MSGS=()
   AUDIT_FINDING_FIXES=()
 
+  local q_repo_path
+  q_repo_path="$(shell_quote "$repo_path")"
+
   # 1. Missing origin remote
   if [[ -z "$INFO_ORIGIN" ]]; then
     AUDIT_FINDING_CODES+=("missing-origin")
     AUDIT_FINDING_MSGS+=("repository has no 'origin' remote")
-    AUDIT_FINDING_FIXES+=("git -C $repo_path remote add origin <url>")
+    AUDIT_FINDING_FIXES+=("git -C $q_repo_path remote add origin <url>")
   fi
 
   # 2. Path identity vs canonical remote
   if [[ -n "$INFO_OWNER" && -n "$INFO_REPO" && "$INFO_CANONICAL" == */* ]]; then
     local canon_owner="${INFO_CANONICAL%%/*}"
     local canon_repo="${INFO_CANONICAL#*/}"
+    local target_dir="$root/$canon_owner/$canon_repo"
+    if [[ -n "$INFO_GROUP" ]]; then
+      target_dir="$root/$canon_owner/$INFO_GROUP/$canon_repo"
+    fi
+    local q_target_dir
+    q_target_dir="$(shell_quote "$target_dir")"
     if ! eq_ci "$INFO_OWNER/$INFO_REPO" "$canon_owner/$canon_repo"; then
       if [[ -n "$INFO_UPSTREAM_SLUG" && -n "$INFO_ORIGIN_SLUG" ]] && eq_ci "$INFO_OWNER/$INFO_REPO" "$INFO_ORIGIN_SLUG"; then
         AUDIT_FINDING_CODES+=("fork-path-mismatch")
         AUDIT_FINDING_MSGS+=("fork is placed under fork owner ($INFO_OWNER/$INFO_REPO) instead of upstream ($INFO_UPSTREAM_SLUG)")
-        AUDIT_FINDING_FIXES+=("move checkout to $root/$canon_owner/$canon_repo")
+        AUDIT_FINDING_FIXES+=("mv $q_repo_path $q_target_dir")
       else
         AUDIT_FINDING_CODES+=("path-mismatch")
         AUDIT_FINDING_MSGS+=("path identity ($INFO_OWNER/$INFO_REPO) does not match canonical remote ($INFO_CANONICAL)")
-        AUDIT_FINDING_FIXES+=("move checkout to $root/$canon_owner/$canon_repo")
+        AUDIT_FINDING_FIXES+=("mv $q_repo_path $q_target_dir")
       fi
     fi
   fi
 
-  # 3. Fork / upstream checks (when upstream remote is configured)
+  # 3. Upstream default check (when upstream remote is configured)
   if [[ -n "$INFO_UPSTREAM" ]]; then
-    if [[ "$protect_push" == true ]]; then
-      local upstream_pushurl
-      upstream_pushurl="$(git -C "$repo_path" config --get remote.upstream.pushurl 2>/dev/null || true)"
-      if [[ "$upstream_pushurl" != "no_push" ]]; then
-        AUDIT_FINDING_CODES+=("upstream-push-unprotected")
-        AUDIT_FINDING_MSGS+=("upstream remote allows push (set pushurl to no_push to guard against accidental pushes)")
-        AUDIT_FINDING_FIXES+=("git -C $repo_path remote set-url --push upstream no_push")
-      fi
-    fi
-
     local gh_resolved
     gh_resolved="$(git -C "$repo_path" config --get remote.upstream.gh-resolved 2>/dev/null || true)"
     if [[ "$gh_resolved" != "base" ]]; then
       AUDIT_FINDING_CODES+=("gh-default-not-upstream")
       AUDIT_FINDING_MSGS+=("gh default repository is not set to upstream")
-      AUDIT_FINDING_FIXES+=("(cd $repo_path && gh repo set-default upstream)")
+      AUDIT_FINDING_FIXES+=("(cd $q_repo_path && gh repo set-default upstream)")
     fi
   fi
 
-  # 4. Contribution checkout config checks (oss workspace with upstream remote)
+  # 4. Contribution checkout checks (explicitly recorded contribution mode)
   if [[ "$INFO_MODE" == "contribute" ]]; then
-    local reconfigure_target="${INFO_UPSTREAM_SLUG:-$INFO_CANONICAL}"
-    local reconfigure_cmd="gh smart-clone --contribute --reconfigure $reconfigure_target"
-    if [[ -n "$INFO_GROUP" ]]; then
-      reconfigure_cmd="gh smart-clone --contribute --reconfigure --group $INFO_GROUP $reconfigure_target"
+    if [[ -n "$INFO_UPSTREAM" && "$protect_push" == true ]]; then
+      local upstream_pushurl
+      upstream_pushurl="$(git -C "$repo_path" config --get remote.upstream.pushurl 2>/dev/null || true)"
+      if [[ "$upstream_pushurl" != "no_push" ]]; then
+        AUDIT_FINDING_CODES+=("upstream-push-unprotected")
+        AUDIT_FINDING_MSGS+=("upstream remote allows push (set pushurl to no_push to guard against accidental pushes)")
+        AUDIT_FINDING_FIXES+=("git -C $q_repo_path remote set-url --push upstream no_push")
+      fi
     fi
+
+    local reconfigure_slug="${INFO_UPSTREAM_SLUG:-$INFO_CANONICAL}"
+    local reconfigure_host="${INFO_UPSTREAM_HOST:-$INFO_RECORDED_HOST}"
+    local reconfigure_target="$reconfigure_slug"
+    if [[ -n "$reconfigure_host" ]] && ! eq_ci "$reconfigure_host" "github.com"; then
+      reconfigure_target="$reconfigure_host/$reconfigure_slug"
+    fi
+
+    local reconfigure_cmd="gh smart-clone --contribute --reconfigure"
+    if [[ -n "$root" && "$root" != "$default_oss_root" ]]; then
+      reconfigure_cmd+=" --oss-prefix $(shell_quote "$root")"
+    fi
+    if [[ -n "$INFO_GROUP" ]]; then
+      reconfigure_cmd+=" --group $(shell_quote "$INFO_GROUP")"
+    fi
+    if [[ "$INFO_ORIGIN_SLUG" == */* ]]; then
+      local orig_owner="${INFO_ORIGIN_SLUG%%/*}"
+      local orig_repo="${INFO_ORIGIN_SLUG#*/}"
+      local up_repo="${reconfigure_slug#*/}"
+      if [[ -n "$orig_owner" ]]; then
+        reconfigure_cmd+=" --fork-owner $(shell_quote "$orig_owner")"
+      fi
+      if [[ -n "$orig_repo" && -n "$up_repo" ]] && ! eq_ci "$orig_repo" "$up_repo"; then
+        reconfigure_cmd+=" --fork-name $(shell_quote "$orig_repo")"
+      fi
+    fi
+    reconfigure_cmd+=" $(shell_quote "$reconfigure_target")"
 
     if [[ -n "$cfg_ssh_alias" && "$INFO_ORIGIN" != "git@$cfg_ssh_alias:"* ]]; then
       AUDIT_FINDING_CODES+=("ssh-alias-mismatch")
@@ -1197,8 +1296,12 @@ cmd_doctor() {
     shift
   done
 
-  prefix="$(strip_trailing_slashes "$(expand_tilde "${prefix:-$(default_prefix)}")")"
-  oss_prefix="$(strip_trailing_slashes "$(expand_tilde "${oss_prefix:-$(default_oss_prefix "$prefix")}")")"
+  local default_main_root default_oss_root
+  default_main_root="$(resolve_abs_path "$(default_prefix)")"
+  default_oss_root="$(resolve_abs_path "$(default_oss_prefix "$default_main_root")")"
+
+  prefix="$(resolve_abs_path "${prefix:-$(default_prefix)}")"
+  oss_prefix="$(resolve_abs_path "${oss_prefix:-$(default_oss_prefix "$prefix")}")"
 
   local cfg_ssh_alias cfg_git_name cfg_git_email protect_push
   cfg_ssh_alias="$(git_config_get smart-clone.sshAlias)"
@@ -1213,7 +1316,7 @@ cmd_doctor() {
   if [[ -n "$target_path" ]]; then
     target_path="$(strip_trailing_slashes "$(expand_tilde "$target_path")")"
     [[ -d "$target_path" ]] || die "path does not exist: $target_path"
-    target_path="$(cd "$target_path" && pwd)"
+    target_path="$(cd "$target_path" && pwd -P)"
     ensure_git_repo "$target_path"
     local top
     top="$(git -C "$target_path" rev-parse --show-toplevel)"
@@ -1238,7 +1341,7 @@ cmd_doctor() {
   if ((${#WORKSPACE_ITEMS[@]})); then
     for item in "${WORKSPACE_ITEMS[@]}"; do
       IFS='|' read -r ws root repo_path <<<"$item"
-      audit_repo "$root" "$ws" "$repo_path" "$cfg_ssh_alias" "$cfg_git_name" "$cfg_git_email" "$protect_push"
+      audit_repo "$root" "$ws" "$repo_path" "$cfg_ssh_alias" "$cfg_git_name" "$cfg_git_email" "$protect_push" "$default_oss_root"
       checked=$((checked + 1))
 
       if ((!${#AUDIT_FINDING_CODES[@]})); then
@@ -1682,7 +1785,7 @@ if [[ "$oss_mode" == true ]]; then
 fi
 
 parsed_selector="$(normalize_repo_selector "$repo_arg")"
-IFS='|' read -r repo_host normalized_repo _ <<<"$parsed_selector"
+IFS='|' read -r repo_host normalized_repo _ _ <<<"$parsed_selector"
 
 raw_repo_info="$(repo_info "$normalized_repo")"
 parse_repo_info "$raw_repo_info"
@@ -1887,7 +1990,12 @@ if [[ "$contribute" == true ]]; then
   ensure_fork "$repo_host" "$canonical_repo" "$fork_owner" "$fork_repo" "$resolved_fork_name" "$name" "$auth_login" "$no_fork" "$json_mode"
 
   if [[ "$reconfigure" == true ]]; then
-    configure_contribution_checkout "$destination" "$upstream_url" "$origin_url" "$git_name" "$git_email"
+    configure_contribution_checkout "$destination" "$upstream_url" "$origin_url" "$git_name" "$git_email" "$repo_host"
+    if [[ "$(git -C "$destination" config --get remote.upstream.pushurl 2>/dev/null || true)" == "no_push" ]]; then
+      upstream_push_protected=true
+    else
+      upstream_push_protected=false
+    fi
     write_path_file "$destination"
     if [[ "$json_mode" == true ]]; then
       warnings_json="[]"
@@ -1919,10 +2027,11 @@ if [[ "$contribute" == true ]]; then
 
   mkdir -p "$(dirname "$destination")"
   if [[ -n "$ssh_alias" ]]; then
-    cmd=(git clone "$origin_url" "$destination")
+    cmd=(git clone)
     if ((${#git_clone_flags[@]})); then
       cmd+=("${git_clone_flags[@]}")
     fi
+    cmd+=(-- "$origin_url" "$destination")
   else
     fork_clone_ref="$(gh_repo_ref "$repo_host" "$fork_repo")"
     cmd=(gh repo clone "$fork_clone_ref" "$destination")
@@ -1936,7 +2045,12 @@ if [[ "$contribute" == true ]]; then
   else
     "${cmd[@]}"
   fi
-  configure_contribution_checkout "$destination" "$upstream_url" "$origin_url" "$git_name" "$git_email"
+  configure_contribution_checkout "$destination" "$upstream_url" "$origin_url" "$git_name" "$git_email" "$repo_host"
+  if [[ "$(git -C "$destination" config --get remote.upstream.pushurl 2>/dev/null || true)" == "no_push" ]]; then
+    upstream_push_protected=true
+  else
+    upstream_push_protected=false
+  fi
   write_path_file "$destination"
 
   if [[ "$json_mode" == true ]]; then
@@ -2044,7 +2158,7 @@ if [[ "$json_mode" != true ]]; then
 fi
 
 if [[ "$dest_exists" == true ]]; then
-  check_existing_non_contribute_checkout "$destination" "$requested_repo" "$canonical_repo"
+  check_existing_non_contribute_checkout "$destination" "$repo_host" "$requested_repo"
   write_path_file "$destination"
   if [[ "$json_mode" == true ]]; then
     warnings_json="[]"
@@ -2081,6 +2195,15 @@ if [[ "$json_mode" == true ]]; then
   "${cmd[@]}" >&2
 else
   "${cmd[@]}"
+fi
+
+if git -C "$destination" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+  if [[ "$oss_mode" == true ]]; then
+    git -C "$destination" config smart-clone.mode oss
+  else
+    git -C "$destination" config smart-clone.mode first-party
+  fi
+  git -C "$destination" config smart-clone.host "$repo_host"
 fi
 
 write_path_file "$destination"
