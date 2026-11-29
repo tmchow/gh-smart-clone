@@ -1209,6 +1209,35 @@ test_doctor_move_repair_handles_occupied_dest_and_legacy_oss_mode() {
   teardown
 }
 
+test_repointed_origin_is_not_masked_by_saved_canonical() {
+  setup
+  # 1. Repointing origin on a normal checkout must be detected by doctor and locate
+  run_ext tmchow/foo >/dev/null
+  local normal_dest="$tmpdir/home/Code/tmchow/foo"
+  git -C "$normal_dest" remote set-url origin https://github.com/other/project.git
+
+  local doc_status doc_out loc_old
+  doc_status="$(run_ext_with_status doctor "$normal_dest")"
+  doc_out="$(cat "$tmpdir/stdout")"
+  loc_old="$(run_ext_with_status locate tmchow/foo)"
+  assert_eq "1" "$doc_status" "doctor flags path-mismatch after normal checkout origin is repointed"
+  assert_contains "$doc_out" "[path-mismatch]" "repointed normal checkout emits path-mismatch"
+  assert_eq "1" "$loc_old" "locate does not return repointed normal checkout for old slug"
+
+  # 2. Repointing origin on a --no-upstream fork invalidates saved smart-clone.canonical
+  run_ext --no-upstream tmchow/orca >/dev/null
+  local fork_dest="$tmpdir/home/Code/stablyai/orca"
+  git -C "$fork_dest" remote set-url origin https://github.com/other/different.git
+
+  doc_status="$(run_ext_with_status doctor "$fork_dest")"
+  doc_out="$(cat "$tmpdir/stdout")"
+  loc_old="$(run_ext_with_status locate stablyai/orca)"
+  assert_eq "1" "$doc_status" "doctor flags path-mismatch when --no-upstream fork origin is repointed"
+  assert_contains "$doc_out" "[path-mismatch]" "repointed fork emits path-mismatch despite stale smart-clone.canonical"
+  assert_eq "1" "$loc_old" "locate ignores stale smart-clone.canonical after origin change"
+  teardown
+}
+
 test_init_emits_valid_shell_wrappers() {
   setup
   local bash_out zsh_out fish_out custom_out status
@@ -1305,6 +1334,7 @@ tests=(
   test_symlinked_oss_root_is_not_scanned_twice
   test_locate_finds_ssh_alias_url_and_no_upstream_fork
   test_doctor_move_repair_handles_occupied_dest_and_legacy_oss_mode
+  test_repointed_origin_is_not_masked_by_saved_canonical
   test_init_emits_valid_shell_wrappers
 )
 

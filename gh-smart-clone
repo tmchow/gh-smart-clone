@@ -422,6 +422,9 @@ configure_contribution_checkout() {
   if [[ -n "${canonical_repo:-}" ]]; then
     git -C "$dest" config smart-clone.canonical "$canonical_repo"
   fi
+  if [[ -n "${fork_repo:-}" ]]; then
+    git -C "$dest" config smart-clone.origin "$fork_repo"
+  fi
 
   if [[ -n "$git_name" ]]; then
     git -C "$dest" config user.name "$git_name"
@@ -745,7 +748,9 @@ inspect_local_repo() {
   INFO_ORIGIN="$(git -C "$repo_path" config --get remote.origin.url 2>/dev/null || true)"
   INFO_UPSTREAM="$(git -C "$repo_path" config --get remote.upstream.url 2>/dev/null || true)"
   INFO_RECORDED_HOST="$(git -C "$repo_path" config --local --get smart-clone.host 2>/dev/null || true)"
-  INFO_RECORDED_CANONICAL="$(git -C "$repo_path" config --local --get smart-clone.canonical 2>/dev/null || true)"
+  local raw_recorded_canonical recorded_origin
+  raw_recorded_canonical="$(git -C "$repo_path" config --local --get smart-clone.canonical 2>/dev/null || true)"
+  recorded_origin="$(git -C "$repo_path" config --local --get smart-clone.origin 2>/dev/null || true)"
   INFO_RECORDED_MODE="$(git -C "$repo_path" config --local --get smart-clone.mode 2>/dev/null || true)"
 
   INFO_ORIGIN_HOST=""
@@ -760,6 +765,15 @@ inspect_local_repo() {
   if [[ -n "$INFO_UPSTREAM" ]]; then
     parsed="$(remote_url_to_host_and_slug "$INFO_UPSTREAM")"
     IFS='|' read -r INFO_UPSTREAM_HOST INFO_UPSTREAM_SLUG <<<"$parsed"
+  fi
+
+  # Only trust recorded canonical identity when origin still matches the origin it was recorded for
+  # (distinguishes a fork cloned with --no-upstream from stale metadata after repointing origin).
+  INFO_RECORDED_CANONICAL=""
+  if [[ -n "$raw_recorded_canonical" && -n "$recorded_origin" && -n "$INFO_ORIGIN_SLUG" ]] && \
+     eq_ci "$INFO_ORIGIN_SLUG" "$recorded_origin" && \
+     ! eq_ci "$raw_recorded_canonical" "$INFO_ORIGIN_SLUG"; then
+    INFO_RECORDED_CANONICAL="$raw_recorded_canonical"
   fi
 
   if [[ -n "$INFO_UPSTREAM_SLUG" ]]; then
@@ -2225,7 +2239,10 @@ if git -C "$destination" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
     git -C "$destination" config smart-clone.mode first-party
   fi
   git -C "$destination" config smart-clone.host "$repo_host"
-  git -C "$destination" config smart-clone.canonical "$canonical_repo"
+  if ! eq_ci "$canonical_repo" "$requested_repo"; then
+    git -C "$destination" config smart-clone.canonical "$canonical_repo"
+    git -C "$destination" config smart-clone.origin "$requested_repo"
+  fi
 fi
 
 write_path_file "$destination"
