@@ -7,6 +7,34 @@ EXT="$ROOT/gh-smart-clone"
 tmpdir=""
 failures=0
 
+SHARED_REMOTES="$(mktemp -d)"
+trap 'rm -rf "$SHARED_REMOTES"' EXIT
+
+create_bare_repo_with_commit() {
+  local bare_path="$1"
+  local seed="$SHARED_REMOTES/seed-$$-$RANDOM"
+  mkdir -p "$(dirname "$bare_path")" "$seed"
+  git init --bare -q "$bare_path"
+  git -C "$seed" init -q
+  git -C "$seed" config user.name "Test Seed"
+  git -C "$seed" config user.email "seed@example.com"
+  git -C "$seed" checkout -q -b main
+  printf 'hello\n' >"$seed/README.md"
+  git -C "$seed" add README.md
+  git -C "$seed" commit -q -m "initial"
+  git -C "$seed" remote add origin "$bare_path"
+  git -C "$seed" push -q origin main
+  git -C "$bare_path" symbolic-ref HEAD refs/heads/main
+  rm -rf "$seed"
+}
+
+create_bare_repo_with_commit "$SHARED_REMOTES/anthropics/claude-code.git"
+create_bare_repo_with_commit "$SHARED_REMOTES/tmchow/claude-code.git"
+create_bare_repo_with_commit "$SHARED_REMOTES/tmchow/my-claude-code.git"
+create_bare_repo_with_commit "$SHARED_REMOTES/octo-org/claude-code.git"
+create_bare_repo_with_commit "$SHARED_REMOTES/acme/widget.git"
+create_bare_repo_with_commit "$SHARED_REMOTES/tmchow/widget.git"
+
 setup() {
   tmpdir="$(mktemp -d)"
   mkdir -p "$tmpdir/bin" "$tmpdir/home"
@@ -15,34 +43,61 @@ setup() {
 #!/usr/bin/env bash
 set -euo pipefail
 
+if [[ "${1:-}" == "config" && "${2:-}" == "get" && "${3:-}" == "git_protocol" ]]; then
+  if [[ -n "${GH_FAKE_LOG:-}" ]]; then
+    printf 'gh %s\n' "$*" >>"$GH_FAKE_LOG"
+  fi
+  printf '%s\n' "${GH_FAKE_GIT_PROTOCOL:-https}"
+  exit 0
+fi
+
+if [[ "${1:-}" == "repo" && "${2:-}" == "set-default" ]]; then
+  if [[ -n "${GH_FAKE_LOG:-}" ]]; then
+    printf 'gh %s\n' "$*" >>"$GH_FAKE_LOG"
+  fi
+  target="${3:-upstream}"
+  git config "remote.${target}.gh-resolved" base
+  exit 0
+fi
+
 if [[ "${1:-}" == "repo" && "${2:-}" == "view" ]]; then
   if [[ -n "${GH_FAKE_LOG:-}" ]]; then
     printf 'gh %s\n' "$*" >>"$GH_FAKE_LOG"
   fi
   repo="$3"
+  perm="${GH_FAKE_PERMISSION:-READ}"
+  archived="${GH_FAKE_ARCHIVED:-false}"
   case "$repo" in
     tmchow/foo)
-      printf 'tmchow/foo\tfalse\t\n'
+      printf 'tmchow/foo|false||ADMIN|%s\n' "$archived"
       ;;
     EveryInc/compound-engineering-plugin)
-      printf 'EveryInc/compound-engineering-plugin\tfalse\t\n'
+      printf 'EveryInc/compound-engineering-plugin|false||READ|%s\n' "$archived"
       ;;
     tmchow/orca)
-      printf 'tmchow/orca\ttrue\tstablyai/orca\n'
+      printf 'tmchow/orca|true|stablyai/orca|ADMIN|%s\n' "$archived"
       ;;
     stablyai/orca)
-      printf 'stablyai/orca\tfalse\t\n'
+      printf 'stablyai/orca|false||%s|%s\n' "$perm" "$archived"
       ;;
     anthropics/claude-code)
-      printf 'anthropics/claude-code\tfalse\t\n'
+      printf 'anthropics/claude-code|false||%s|%s\n' "$perm" "$archived"
       ;;
-    tmchow/claude-code)
+    tmchow/claude-code|TmChow/claude-code)
       if [[ "${GH_FAKE_BAD_FORK:-}" == "1" ]]; then
-        printf 'tmchow/claude-code\ttrue\tother/claude-code\n'
+        printf 'tmchow/claude-code|true|other/claude-code|ADMIN|false\n'
       elif [[ "${GH_FAKE_NONFORK:-}" == "1" ]]; then
-        printf 'tmchow/claude-code\tfalse\t\n'
+        printf 'tmchow/claude-code|false||ADMIN|false\n'
       elif [[ "${GH_FAKE_FORK_EXISTS:-}" == "1" || -s "${GH_FAKE_STATE:-/dev/null}" ]]; then
-        printf 'tmchow/claude-code\ttrue\tanthropics/claude-code\n'
+        printf 'tmchow/claude-code|true|anthropics/claude-code|ADMIN|false\n'
+      else
+        printf 'unknown repo %s\n' "$repo" >&2
+        exit 1
+      fi
+      ;;
+    tmchow/my-claude-code)
+      if [[ "${GH_FAKE_FORK_EXISTS:-}" == "1" || -s "${GH_FAKE_STATE:-/dev/null}" ]]; then
+        printf 'tmchow/my-claude-code|true|anthropics/claude-code|ADMIN|false\n'
       else
         printf 'unknown repo %s\n' "$repo" >&2
         exit 1
@@ -50,14 +105,25 @@ if [[ "${1:-}" == "repo" && "${2:-}" == "view" ]]; then
       ;;
     octo-org/claude-code)
       if [[ "${GH_FAKE_FORK_EXISTS:-}" == "1" || -s "${GH_FAKE_STATE:-/dev/null}" ]]; then
-        printf 'octo-org/claude-code\ttrue\tanthropics/claude-code\n'
+        printf 'octo-org/claude-code|true|anthropics/claude-code|ADMIN|false\n'
+      else
+        printf 'unknown repo %s\n' "$repo" >&2
+        exit 1
+      fi
+      ;;
+    ghe.corp.example/acme/widget)
+      printf 'acme/widget|false||%s|%s\n' "$perm" "$archived"
+      ;;
+    ghe.corp.example/tmchow/widget)
+      if [[ "${GH_FAKE_FORK_EXISTS:-}" == "1" || -s "${GH_FAKE_STATE:-/dev/null}" ]]; then
+        printf 'tmchow/widget|true|acme/widget|ADMIN|false\n'
       else
         printf 'unknown repo %s\n' "$repo" >&2
         exit 1
       fi
       ;;
     https://github.com/tmchow/orca)
-      printf 'tmchow/orca\ttrue\tstablyai/orca\n'
+      printf 'tmchow/orca|true|stablyai/orca|ADMIN|false\n'
       ;;
     *)
       printf 'unknown repo %s\n' "$repo" >&2
@@ -90,7 +156,13 @@ if [[ "${1:-}" == "repo" && "${2:-}" == "clone" ]]; then
   printf '\n'
   mkdir -p "$destination"
   git -C "$destination" init -q
-  git -C "$destination" remote add origin "https://github.com/$source_repo.git"
+  if [[ "$source_repo" == */*/* ]]; then
+    host="${source_repo%%/*}"
+    slug="${source_repo#*/}"
+    git -C "$destination" remote add origin "https://$host/$slug.git"
+  else
+    git -C "$destination" remote add origin "https://github.com/$source_repo.git"
+  fi
   exit 0
 fi
 
@@ -115,12 +187,25 @@ teardown() {
 }
 
 run_ext() {
-  PATH="$tmpdir/bin:$PATH" HOME="$tmpdir/home" GH_FAKE_LOG="$tmpdir/gh.log" GH_FAKE_STATE="$tmpdir/state" "$EXT" "$@"
+  PATH="$tmpdir/bin:$PATH" \
+    HOME="$tmpdir/home" \
+    GH_FAKE_LOG="$tmpdir/gh.log" \
+    GH_FAKE_STATE="$tmpdir/state" \
+    GIT_CONFIG_COUNT=4 \
+    GIT_CONFIG_KEY_0="url.$SHARED_REMOTES/.insteadOf" \
+    GIT_CONFIG_VALUE_0="https://github.com/" \
+    GIT_CONFIG_KEY_1="url.$SHARED_REMOTES/.insteadOf" \
+    GIT_CONFIG_VALUE_1="git@github.com:" \
+    GIT_CONFIG_KEY_2="url.$SHARED_REMOTES/.insteadOf" \
+    GIT_CONFIG_VALUE_2="git@github.com-work:" \
+    GIT_CONFIG_KEY_3="url.$SHARED_REMOTES/.insteadOf" \
+    GIT_CONFIG_VALUE_3="https://ghe.corp.example/" \
+    "$EXT" "$@"
 }
 
 run_ext_with_status() {
   set +e
-  PATH="$tmpdir/bin:$PATH" HOME="$tmpdir/home" GH_FAKE_LOG="$tmpdir/gh.log" GH_FAKE_STATE="$tmpdir/state" "$EXT" "$@" >"$tmpdir/stdout" 2>"$tmpdir/stderr"
+  run_ext "$@" >"$tmpdir/stdout" 2>"$tmpdir/stderr"
   local status=$?
   set -e
   printf '%s\n' "$status"
@@ -165,6 +250,22 @@ assert_not_contains() {
     failures=$((failures + 1))
   else
     printf 'ok - %s\n' "$message"
+  fi
+}
+
+assert_valid_json() {
+  local payload="$1"
+  local message="$2"
+  if command -v python3 >/dev/null 2>&1; then
+    if printf '%s' "$payload" | python3 -c 'import json, sys; json.load(sys.stdin)' 2>/dev/null; then
+      printf 'ok - %s\n' "$message"
+    else
+      printf 'not ok - %s\n' "$message"
+      printf '  invalid json: %s\n' "$payload"
+      failures=$((failures + 1))
+    fi
+  else
+    printf 'ok - %s (python3 unavailable, skipped parser check)\n' "$message"
   fi
 }
 
@@ -434,6 +535,36 @@ test_url_selector_is_supported_when_gh_resolves_it() {
   teardown
 }
 
+test_url_normalization_handles_pr_issue_tree_and_ssh_urls() {
+  setup
+  local out_pr out_issue out_tree out_ssh out_ssh_proto out_slash
+  out_pr="$(run_ext --oss --print-path https://github.com/stablyai/orca/pull/42)"
+  out_issue="$(run_ext --oss --print-path "https://github.com/stablyai/orca/issues/9?tab=1#issuecomment-2")"
+  out_tree="$(run_ext --oss --print-path https://github.com/stablyai/orca/tree/main/src/cli)"
+  out_ssh="$(run_ext --print-path git@github.com:tmchow/orca.git)"
+  out_ssh_proto="$(run_ext --print-path ssh://git@github.com/tmchow/orca.git)"
+  out_slash="$(run_ext --print-path tmchow/foo/)"
+  assert_eq "$tmpdir/home/Code/oss/stablyai/orca" "$out_pr" "PR URL normalizes to owner/repo"
+  assert_eq "$tmpdir/home/Code/oss/stablyai/orca" "$out_issue" "issue URL with query/fragment normalizes"
+  assert_eq "$tmpdir/home/Code/oss/stablyai/orca" "$out_tree" "tree URL normalizes to owner/repo"
+  assert_eq "$tmpdir/home/Code/stablyai/orca" "$out_ssh" "SCP SSH URL normalizes to owner/repo"
+  assert_eq "$tmpdir/home/Code/stablyai/orca" "$out_ssh_proto" "ssh:// URL normalizes to owner/repo"
+  assert_eq "$tmpdir/home/Code/tmchow/foo" "$out_slash" "trailing slash normalizes"
+  teardown
+}
+
+test_enterprise_host_is_preserved() {
+  setup
+  local dest origin upstream
+  dest="$tmpdir/home/Code/oss/acme/widget"
+  run_ext --contribute https://ghe.corp.example/acme/widget/pull/7 >/dev/null
+  origin="$(git -C "$dest" config --get remote.origin.url)"
+  upstream="$(git -C "$dest" config --get remote.upstream.url)"
+  assert_eq "https://ghe.corp.example/tmchow/widget.git" "$origin" "enterprise contribute sets enterprise origin"
+  assert_eq "https://ghe.corp.example/acme/widget.git" "$upstream" "enterprise contribute sets enterprise upstream"
+  teardown
+}
+
 test_contribute_print_path_uses_oss_upstream_path_without_mutation() {
   setup
   local output log
@@ -455,27 +586,84 @@ test_contribute_dry_run_lists_external_actions_without_mutation() {
   output="$(GIT_CONFIG_GLOBAL="$tmpdir/gitconfig" run_ext --contribute --dry-run anthropics/claude-code)"
   log="$(cat "$tmpdir/gh.log")"
   assert_contains "$output" "mode: contribute" "contribute dry-run names mode"
+  assert_contains "$output" "fork-status: missing" "contribute dry-run checks fork state"
   assert_contains "$output" "action: ensure fork tmchow/claude-code from anthropics/claude-code" "contribute dry-run shows fork action"
   assert_contains "$output" "action: clone tmchow/claude-code to $tmpdir/home/Code/oss/anthropics/claude-code" "contribute dry-run shows clone action"
   assert_contains "$output" "origin: git@github.com-work:tmchow/claude-code.git" "contribute dry-run shows ssh alias origin"
+  assert_contains "$output" "upstream-push: disabled (no_push)" "contribute dry-run shows upstream push protection"
   assert_contains "$output" "git user.email: user@example.com" "contribute dry-run shows configured identity"
   assert_not_contains "$log" "repo fork" "contribute dry-run does not create fork"
   assert_not_contains "$log" "repo clone" "contribute dry-run does not clone"
   teardown
 }
 
+test_contribute_dry_run_reports_existing_fork_and_destination_state() {
+  setup
+  local dest output log
+  dest="$tmpdir/home/Code/oss/anthropics/claude-code"
+  mkdir -p "$dest"
+  git -C "$dest" init -q
+  output="$(GH_FAKE_FORK_EXISTS=1 run_ext --contribute --dry-run anthropics/claude-code)"
+  log="$(cat "$tmpdir/gh.log")"
+  assert_contains "$output" "fork-status: valid" "dry-run detects existing valid fork"
+  assert_contains "$output" "action: reuse existing fork tmchow/claude-code" "dry-run says it will reuse existing fork"
+  assert_contains "$output" "destination-status: exists" "dry-run detects existing destination"
+  assert_contains "$output" "pass --reconfigure" "dry-run warns that existing destination needs --reconfigure"
+  assert_not_contains "$log" "repo fork" "state-aware dry-run does not create fork"
+  teardown
+}
+
 test_contribute_creates_fork_and_clones_fork_to_upstream_path() {
   setup
-  local output dest log origin upstream
+  local output dest log origin upstream pushurl gh_resolved upstream_ref
   dest="$tmpdir/home/Code/oss/anthropics/claude-code"
   output="$(run_ext --contribute anthropics/claude-code)"
   log="$(cat "$tmpdir/gh.log")"
   origin="$(git -C "$dest" remote get-url origin)"
   upstream="$(git -C "$dest" remote get-url upstream)"
+  pushurl="$(git -C "$dest" config --get remote.upstream.pushurl)"
+  gh_resolved="$(git -C "$dest" config --get remote.upstream.gh-resolved)"
+  upstream_ref="$(git -C "$dest" rev-parse --verify refs/remotes/upstream/main)"
   assert_contains "$log" "gh repo fork anthropics/claude-code --default-branch-only --clone=false" "contribute creates missing fork"
+  assert_contains "$log" "gh repo set-default upstream" "contribute sets gh default repo to upstream"
   assert_contains "$output" $'clone\ttmchow/claude-code\t'"$dest" "contribute clones fork source"
   assert_eq "https://github.com/tmchow/claude-code.git" "$origin" "contribute configures origin to fork"
   assert_eq "https://github.com/anthropics/claude-code.git" "$upstream" "contribute configures upstream remote"
+  assert_eq "no_push" "$pushurl" "contribute protects upstream against accidental push"
+  assert_eq "base" "$gh_resolved" "contribute marks upstream as gh default base"
+  assert_eq "40" "${#upstream_ref}" "contribute fetches upstream refs"
+  teardown
+}
+
+test_contribute_can_disable_upstream_push_protection() {
+  setup
+  local dest pushurl
+  dest="$tmpdir/home/Code/oss/anthropics/claude-code"
+  git config --file "$tmpdir/gitconfig" smart-clone.protectUpstreamPush false
+  GIT_CONFIG_GLOBAL="$tmpdir/gitconfig" GH_FAKE_FORK_EXISTS=1 run_ext --contribute anthropics/claude-code >/dev/null
+  pushurl="$(git -C "$dest" config --get remote.upstream.pushurl || true)"
+  assert_eq "" "$pushurl" "upstream push protection can be opted out via config"
+  teardown
+}
+
+test_contribute_respects_gh_ssh_protocol() {
+  setup
+  local dest origin upstream
+  dest="$tmpdir/home/Code/oss/anthropics/claude-code"
+  GH_FAKE_GIT_PROTOCOL=ssh GH_FAKE_FORK_EXISTS=1 run_ext --contribute anthropics/claude-code >/dev/null
+  origin="$(git -C "$dest" config --get remote.origin.url)"
+  upstream="$(git -C "$dest" config --get remote.upstream.url)"
+  assert_eq "git@github.com:tmchow/claude-code.git" "$origin" "contribute respects ssh git_protocol for origin"
+  assert_eq "git@github.com:anthropics/claude-code.git" "$upstream" "contribute respects ssh git_protocol for upstream"
+  teardown
+}
+
+test_contribute_single_api_user_call() {
+  setup
+  local count
+  GH_FAKE_FORK_EXISTS=1 run_ext --contribute anthropics/claude-code >/dev/null
+  count="$(grep -c '^gh api user' "$tmpdir/gh.log")"
+  assert_eq "1" "$count" "contribute calls gh api user only once"
   teardown
 }
 
@@ -491,7 +679,7 @@ test_contribute_reuses_existing_fork() {
 
 test_contribute_sets_identity_and_ssh_alias_when_configured() {
   setup
-  local dest origin git_name git_email
+  local dest origin git_name git_email log
   dest="$tmpdir/home/Code/oss/anthropics/claude-code"
   git config --file "$tmpdir/gitconfig" smart-clone.gitName "Example User"
   git config --file "$tmpdir/gitconfig" smart-clone.gitEmail user@example.com
@@ -500,9 +688,84 @@ test_contribute_sets_identity_and_ssh_alias_when_configured() {
   origin="$(git -C "$dest" remote get-url origin)"
   git_name="$(git -C "$dest" config user.name)"
   git_email="$(git -C "$dest" config user.email)"
-  assert_eq "git@github.com-work:tmchow/claude-code.git" "$origin" "contribute rewrites origin to ssh alias"
+  log="$(cat "$tmpdir/gh.log")"
+  assert_eq "git@github.com-work:tmchow/claude-code.git" "$origin" "contribute clones and sets ssh alias origin"
+  assert_not_contains "$log" "gh repo clone" "ssh alias clones directly via git instead of default github.com"
   assert_eq "Example User" "$git_name" "contribute sets configured user.name"
   assert_eq "user@example.com" "$git_email" "contribute sets configured user.email"
+  teardown
+}
+
+test_contribute_case_insensitive_owner_checks() {
+  setup
+  local log status stderr
+  git config --file "$tmpdir/gitconfig" smart-clone.forkOwner TmChow
+  GIT_CONFIG_GLOBAL="$tmpdir/gitconfig" GH_FAKE_LOGIN=tmchow run_ext --contribute anthropics/claude-code >/dev/null
+  log="$(cat "$tmpdir/gh.log")"
+  assert_not_contains "$log" "--org" "case-differing personal login does not pass --org"
+
+  status="$(run_ext_with_status --contribute --fork-owner Anthropics anthropics/claude-code)"
+  stderr="$(cat "$tmpdir/stderr")"
+  assert_eq "1" "$status" "same-owner check is case-insensitive"
+  assert_contains "$stderr" "upstream owner is the configured fork owner" "case-insensitive same-owner error is explicit"
+  teardown
+}
+
+test_contribute_custom_fork_name() {
+  setup
+  local dest log origin
+  dest="$tmpdir/home/Code/oss/anthropics/claude-code"
+  run_ext --contribute --fork-name my-claude-code anthropics/claude-code >/dev/null
+  log="$(cat "$tmpdir/gh.log")"
+  origin="$(git -C "$dest" remote get-url origin)"
+  assert_contains "$log" "gh repo fork anthropics/claude-code --default-branch-only --clone=false --fork-name my-claude-code" "custom fork-name forwards --fork-name"
+  assert_eq "https://github.com/tmchow/my-claude-code.git" "$origin" "custom fork-name sets origin to renamed fork"
+  teardown
+}
+
+test_contribute_refuses_archived_repo_unless_forced() {
+  setup
+  local status stderr dest
+  dest="$tmpdir/home/Code/oss/anthropics/claude-code"
+  status="$(GH_FAKE_ARCHIVED=true run_ext_with_status --contribute anthropics/claude-code)"
+  stderr="$(cat "$tmpdir/stderr")"
+  assert_eq "1" "$status" "contribute refuses archived repo by default"
+  assert_contains "$stderr" "is archived" "archived refusal explains reason"
+
+  GH_FAKE_ARCHIVED=true GH_FAKE_FORK_EXISTS=1 run_ext --contribute --force anthropics/claude-code >/dev/null
+  assert_eq "true" "$(git -C "$dest" rev-parse --is-inside-work-tree)" "contribute --force allows archived repo"
+  teardown
+}
+
+test_normal_mode_hints_on_read_only_repo_and_warns_archived() {
+  setup
+  local status stderr
+  status="$(run_ext_with_status EveryInc/compound-engineering-plugin)"
+  stderr="$(cat "$tmpdir/stderr")"
+  assert_eq "0" "$status" "normal mode still succeeds on READ repo"
+  assert_contains "$stderr" "consider --oss" "normal mode hints about --oss on READ repo"
+
+  status="$(GH_FAKE_ARCHIVED=true run_ext_with_status --oss anthropics/claude-code)"
+  stderr="$(cat "$tmpdir/stderr")"
+  assert_eq "0" "$status" "oss mode succeeds on archived repo"
+  assert_contains "$stderr" "is archived" "oss mode warns on archived repo"
+  teardown
+}
+
+test_normal_mode_existing_same_repo_is_idempotent() {
+  setup
+  local dest output status stderr
+  dest="$tmpdir/home/Code/tmchow/foo"
+  run_ext tmchow/foo >/dev/null
+  output="$(run_ext tmchow/foo)"
+  assert_contains "$output" "Already cloned tmchow/foo at $dest" "re-running normal clone on matching repo is idempotent"
+
+  # Different remote at same destination must fail safely
+  git -C "$dest" remote set-url origin https://github.com/other/bar.git
+  status="$(run_ext_with_status tmchow/foo)"
+  stderr="$(cat "$tmpdir/stderr")"
+  assert_eq "1" "$status" "normal mode refuses to overwrite conflicting remote"
+  assert_contains "$stderr" "different remote" "conflicting destination error is explicit"
   teardown
 }
 
@@ -532,7 +795,7 @@ test_contribute_existing_destination_requires_reconfigure() {
 
 test_contribute_reconfigure_updates_existing_checkout() {
   setup
-  local dest output origin upstream git_name git_email
+  local dest output origin upstream git_name git_email pushurl gh_resolved
   dest="$tmpdir/home/Code/oss/anthropics/claude-code"
   mkdir -p "$dest"
   git -C "$dest" init -q
@@ -544,11 +807,15 @@ test_contribute_reconfigure_updates_existing_checkout() {
   output="$(GIT_CONFIG_GLOBAL="$tmpdir/gitconfig" GH_FAKE_FORK_EXISTS=1 run_ext --contribute --reconfigure anthropics/claude-code)"
   origin="$(git -C "$dest" remote get-url origin)"
   upstream="$(git -C "$dest" remote get-url upstream)"
+  pushurl="$(git -C "$dest" config --get remote.upstream.pushurl)"
+  gh_resolved="$(git -C "$dest" config --get remote.upstream.gh-resolved)"
   git_name="$(git -C "$dest" config user.name)"
   git_email="$(git -C "$dest" config user.email)"
   assert_contains "$output" "Reconfigured $dest for contribution to anthropics/claude-code" "reconfigure reports updated checkout"
   assert_eq "git@github.com-work:tmchow/claude-code.git" "$origin" "reconfigure updates origin"
   assert_eq "https://github.com/anthropics/claude-code.git" "$upstream" "reconfigure updates upstream"
+  assert_eq "no_push" "$pushurl" "reconfigure protects upstream pushurl"
+  assert_eq "base" "$gh_resolved" "reconfigure sets gh default repo"
   assert_eq "Example User" "$git_name" "reconfigure sets user.name"
   assert_eq "user@example.com" "$git_email" "reconfigure sets user.email"
   teardown
@@ -597,6 +864,174 @@ test_contribute_refuses_upstream_owned_by_fork_owner() {
   teardown
 }
 
+test_json_output_is_valid_across_modes() {
+  setup
+  local j_path j_dry j_clone j_contrib_dry j_contrib
+  j_path="$(run_ext --print-path --json tmchow/orca)"
+  j_dry="$(run_ext --dry-run --json --group illo tmchow/foo)"
+  j_clone="$(run_ext --json tmchow/foo 2>/dev/null)"
+  j_contrib_dry="$(run_ext --contribute --dry-run --json anthropics/claude-code)"
+  j_contrib="$(GH_FAKE_FORK_EXISTS=1 run_ext --contribute --json anthropics/claude-code 2>/dev/null)"
+
+  assert_valid_json "$j_path" "print-path --json produces valid JSON"
+  assert_valid_json "$j_dry" "normal dry-run --json produces valid JSON"
+  assert_valid_json "$j_clone" "normal clone --json produces valid JSON"
+  assert_valid_json "$j_contrib_dry" "contribute dry-run --json produces valid JSON"
+  assert_valid_json "$j_contrib" "contribute clone --json produces valid JSON"
+  assert_contains "$j_dry" '"group":"illo"' "dry-run JSON includes group"
+  assert_contains "$j_clone" '"action":"cloned"' "clone JSON reports cloned action"
+  assert_contains "$j_contrib" '"upstreamPushProtected":true' "contribute JSON reports upstream push protection"
+  teardown
+}
+
+test_path_file_records_destination() {
+  setup
+  local path_file recorded
+  path_file="$tmpdir/path.out"
+  GH_SMART_CLONE_PATH_FILE="$path_file" run_ext --group illo tmchow/foo >/dev/null
+  recorded="$(cat "$path_file")"
+  assert_eq "$tmpdir/home/Code/tmchow/illo/foo" "$recorded" "clone writes resolved destination to GH_SMART_CLONE_PATH_FILE"
+
+  : >"$path_file"
+  GH_SMART_CLONE_PATH_FILE="$path_file" run_ext locate tmchow/foo >/dev/null
+  recorded="$(cat "$path_file")"
+  assert_eq "$tmpdir/home/Code/tmchow/illo/foo" "$recorded" "locate writes matched destination to GH_SMART_CLONE_PATH_FILE"
+  teardown
+}
+
+test_list_reports_first_party_oss_contribute_and_grouped_repos() {
+  setup
+  run_ext --group illo tmchow/foo >/dev/null
+  run_ext --oss stablyai/orca >/dev/null
+  GH_FAKE_FORK_EXISTS=1 run_ext --contribute anthropics/claude-code >/dev/null
+
+  local all_out oss_out fp_out json_out
+  all_out="$(run_ext list)"
+  oss_out="$(run_ext list --oss)"
+  fp_out="$(run_ext list --first-party)"
+  json_out="$(run_ext list --json)"
+
+  assert_contains "$all_out" "first-party" "list identifies first-party repo"
+  assert_contains "$all_out" "[group:illo]" "list annotates grouped repo"
+  assert_contains "$all_out" "oss" "list identifies oss repo"
+  assert_contains "$all_out" "contribute" "list identifies contribute repo"
+  assert_not_contains "$oss_out" "tmchow/illo/foo" "list --oss excludes first-party repos"
+  assert_not_contains "$fp_out" "anthropics/claude-code" "list --first-party excludes oss repos"
+  assert_valid_json "$json_out" "list --json emits valid JSON"
+  assert_contains "$json_out" '"group":"illo"' "list --json includes group metadata"
+  teardown
+}
+
+test_locate_finds_grouped_and_oss_checkouts_by_slug_or_url() {
+  setup
+  run_ext --group illo tmchow/foo >/dev/null
+  GH_FAKE_FORK_EXISTS=1 run_ext --contribute anthropics/claude-code >/dev/null
+
+  local found_grouped found_pr found_fork json_found status
+  found_grouped="$(run_ext locate tmchow/foo)"
+  found_pr="$(run_ext locate https://github.com/anthropics/claude-code/pull/99)"
+  found_fork="$(run_ext locate tmchow/claude-code)"
+  json_found="$(run_ext locate --json anthropics/claude-code)"
+  status="$(run_ext_with_status locate nobody/missing)"
+
+  assert_eq "$tmpdir/home/Code/tmchow/illo/foo" "$found_grouped" "locate finds repo inside group folder"
+  assert_eq "$tmpdir/home/Code/oss/anthropics/claude-code" "$found_pr" "locate normalizes PR URL and finds oss checkout"
+  assert_eq "$tmpdir/home/Code/oss/anthropics/claude-code" "$found_fork" "locate matches by fork origin slug"
+  assert_valid_json "$json_found" "locate --json emits valid JSON"
+  assert_eq "1" "$status" "locate exits 1 when no checkout matches"
+  teardown
+}
+
+test_doctor_passes_on_healthy_workspace() {
+  setup
+  run_ext --group illo tmchow/foo >/dev/null
+  run_ext --oss stablyai/orca >/dev/null
+  GH_FAKE_FORK_EXISTS=1 run_ext --contribute anthropics/claude-code >/dev/null
+
+  local status stdout json_out
+  status="$(run_ext_with_status doctor)"
+  stdout="$(cat "$tmpdir/stdout")"
+  json_out="$(run_ext doctor --json)"
+
+  assert_eq "0" "$status" "doctor exits 0 on healthy workspace"
+  assert_contains "$stdout" "3 healthy, 0 issue(s)" "doctor reports all repos healthy"
+  assert_valid_json "$json_out" "doctor --json emits valid JSON"
+  assert_contains "$json_out" '"issues":0' "doctor --json reports zero issues"
+  teardown
+}
+
+test_doctor_detects_drift_and_suggests_fixes() {
+  setup
+  # 1. Misplaced fork under fork owner + unprotected upstream + missing gh-resolved
+  local bad_fork="$tmpdir/home/Code/oss/tmchow/claude-code"
+  mkdir -p "$bad_fork"
+  git -C "$bad_fork" init -q
+  git -C "$bad_fork" remote add origin https://github.com/tmchow/claude-code.git
+  git -C "$bad_fork" remote add upstream https://github.com/anthropics/claude-code.git
+
+  # 2. Missing origin repo
+  local no_origin="$tmpdir/home/Code/tmchow/orphan"
+  mkdir -p "$no_origin"
+  git -C "$no_origin" init -q
+
+  # Configure sshAlias & identity so contribution checkout drift is also detected
+  git config --file "$tmpdir/gitconfig" smart-clone.sshAlias github.com-work
+  git config --file "$tmpdir/gitconfig" smart-clone.gitEmail user@example.com
+
+  local status stdout json_status json_out
+  status="$(GIT_CONFIG_GLOBAL="$tmpdir/gitconfig" run_ext_with_status doctor)"
+  stdout="$(cat "$tmpdir/stdout")"
+  json_status="$(GIT_CONFIG_GLOBAL="$tmpdir/gitconfig" run_ext_with_status doctor --json)"
+  json_out="$(cat "$tmpdir/stdout")"
+
+  assert_eq "1" "$status" "doctor exits 1 when issues are found"
+  assert_contains "$stdout" "[fork-path-mismatch]" "doctor detects fork placed under fork owner"
+  assert_contains "$stdout" "[upstream-push-unprotected]" "doctor detects unprotected upstream pushurl"
+  assert_contains "$stdout" "[gh-default-not-upstream]" "doctor detects missing gh default upstream"
+  assert_contains "$stdout" "[ssh-alias-mismatch]" "doctor detects sshAlias drift"
+  assert_contains "$stdout" "[identity-mismatch]" "doctor detects git identity drift"
+  assert_contains "$stdout" "[missing-origin]" "doctor detects missing origin"
+  assert_eq "1" "$json_status" "doctor --json exits 1 when issues are found"
+  assert_valid_json "$json_out" "doctor --json with findings emits valid JSON"
+  teardown
+}
+
+test_doctor_single_path_mode() {
+  setup
+  GH_FAKE_FORK_EXISTS=1 run_ext --contribute anthropics/claude-code >/dev/null
+  local target="$tmpdir/home/Code/oss/anthropics/claude-code"
+  local status stdout
+  status="$(run_ext_with_status doctor "$target")"
+  stdout="$(cat "$tmpdir/stdout")"
+  assert_eq "0" "$status" "doctor on single healthy path exits 0"
+  assert_contains "$stdout" "Checked 1 repository(ies): 1 healthy, 0 issue(s)" "doctor single path audits only that repo"
+  teardown
+}
+
+test_init_emits_valid_shell_wrappers() {
+  setup
+  local bash_out zsh_out fish_out custom_out status
+  bash_out="$(run_ext init bash)"
+  zsh_out="$(run_ext init zsh)"
+  fish_out="$(run_ext init fish)"
+  custom_out="$(run_ext init --cmd smartcd bash)"
+  status="$(run_ext_with_status init tcsh)"
+
+  assert_contains "$bash_out" "gsc()" "init bash emits gsc function"
+  assert_contains "$zsh_out" "compdef _gsc_complete gsc" "init zsh emits zsh completion"
+  assert_contains "$fish_out" "function gsc" "init fish emits fish function"
+  assert_contains "$custom_out" "smartcd()" "init --cmd customizes function name"
+  assert_eq "1" "$status" "init rejects unsupported shell"
+
+  if printf '%s\n' "$bash_out" | /bin/bash -n 2>/dev/null; then
+    printf 'ok - init bash output passes bash -n syntax check\n'
+  else
+    printf 'not ok - init bash output passes bash -n syntax check\n'
+    failures=$((failures + 1))
+  fi
+  teardown
+}
+
 tests=(
   test_skill_frontmatter_is_agent_trigger_ready
   test_normal_repo_uses_owner_path
@@ -628,11 +1063,22 @@ tests=(
   test_clone_forwards_requested_fork_and_uses_upstream_destination
   test_clone_flags_are_forwarded
   test_url_selector_is_supported_when_gh_resolves_it
+  test_url_normalization_handles_pr_issue_tree_and_ssh_urls
+  test_enterprise_host_is_preserved
   test_contribute_print_path_uses_oss_upstream_path_without_mutation
   test_contribute_dry_run_lists_external_actions_without_mutation
+  test_contribute_dry_run_reports_existing_fork_and_destination_state
   test_contribute_creates_fork_and_clones_fork_to_upstream_path
+  test_contribute_can_disable_upstream_push_protection
+  test_contribute_respects_gh_ssh_protocol
+  test_contribute_single_api_user_call
   test_contribute_reuses_existing_fork
   test_contribute_sets_identity_and_ssh_alias_when_configured
+  test_contribute_case_insensitive_owner_checks
+  test_contribute_custom_fork_name
+  test_contribute_refuses_archived_repo_unless_forced
+  test_normal_mode_hints_on_read_only_repo_and_warns_archived
+  test_normal_mode_existing_same_repo_is_idempotent
   test_contribute_no_fork_requires_existing_fork
   test_contribute_existing_destination_requires_reconfigure
   test_contribute_reconfigure_updates_existing_checkout
@@ -640,6 +1086,14 @@ tests=(
   test_contribute_errors_when_existing_repo_is_not_a_fork
   test_contribute_org_fork_owner_uses_org_flag
   test_contribute_refuses_upstream_owned_by_fork_owner
+  test_json_output_is_valid_across_modes
+  test_path_file_records_destination
+  test_list_reports_first_party_oss_contribute_and_grouped_repos
+  test_locate_finds_grouped_and_oss_checkouts_by_slug_or_url
+  test_doctor_passes_on_healthy_workspace
+  test_doctor_detects_drift_and_suggests_fixes
+  test_doctor_single_path_mode
+  test_init_emits_valid_shell_wrappers
 )
 
 for test_name in "${tests[@]}"; do
