@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.5.0
+
+### Core Hardening
+
+- Respect `gh`'s configured `git_protocol` (`ssh` or `https`) and GitHub Enterprise hosts instead of hardcoding `https://github.com/`.
+- Clone directly via `git clone` when `smart-clone.sshAlias` is configured so private/org forks bound to an SSH alias work before remote setup.
+- Complete `--contribute` checkout wiring: disable accidental pushes to `upstream` (`remote.upstream.pushurl = no_push`, configurable via `smart-clone.protectUpstreamPush`), set `gh`'s default repository to `upstream` (`gh repo set-default upstream`), and fetch `upstream`.
+- Normalize pasted GitHub URLs including `/pull/<n>`, `/issues/<n>`, `/tree/...`, `/blob/...`, `git@...`, `ssh://...`, and trailing slashes.
+- Add `--fork-name <name>` for custom contribution fork repository names and `--force` to explicitly allow `--contribute` on archived repos.
+- Add single-call metadata guardrails from `gh repo view`: refuse `--contribute` on archived repos by default, warn on archived repos in normal/`--oss`, and print a helpful hint when normal-cloning a `READ`-only repo.
+- Make owner/repo/parent comparisons case-insensitive, eliminate the duplicate `gh api user` call, and extend `wait_for_fork` backoff (~30s).
+- Make `--contribute --dry-run` state-aware (inspecting local destination and fork status without mutating) and handle matching existing checkouts cleanly in normal and `--oss` modes.
+
+### Workspace Awareness & Agent UX
+
+- Add `gh smart-clone list` to list checkouts across main, OSS, and grouped folders.
+- Add `gh smart-clone locate <repo>` to find local checkouts offline by slug, fork origin, or pasted GitHub URL.
+- Add `gh smart-clone doctor [path]` to audit checkouts for path drift, unprotected `upstream` push URLs, missing `gh` default repo, missing `origin`, and contribution identity/SSH alias drift.
+- Add `gh smart-clone init <bash|zsh|fish>` to generate a `gsc` clone-and-`cd` shell helper (backed by `GH_SMART_CLONE_PATH_FILE`) and tab completions.
+- Add `--json` output across clone, `--dry-run`, `--print-path`, `list`, `locate`, and `doctor` for deterministic AI agent automation.
+- Expand CI to test on both Ubuntu and macOS (Bash 3.2) and validate the agent skill.
+
 ## 0.4.0
 
 - Add `--group`/`-g` to place a cosmetic organizational folder between owner and

@@ -6,10 +6,37 @@ on:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v5
       - name: Run ShellCheck
+        if: runner.os == 'Linux'
         run: shellcheck gh-smart-clone test/run-tests.bash
       - name: Run tests
-        run: ./test/run-tests.bash
+        run: /bin/bash ./test/run-tests.bash
+      - name: Validate agent skill frontmatter
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import sys
+
+          text = Path("skills/gh-smart-clone/SKILL.md").read_text(encoding="utf-8")
+          lines = text.splitlines()
+          assert lines[0] == "---", "SKILL.md must start with YAML frontmatter"
+          end = lines.index("---", 1)
+          fm = {}
+          for line in lines[1:end]:
+              if ":" in line:
+                  k, v = line.split(":", 1)
+                  fm[k.strip()] = v.strip()
+          assert fm.get("name") == "gh-smart-clone", f"unexpected name: {fm.get('name')}"
+          desc = fm.get("description", "")
+          assert len(desc) >= 40, "description too short to trigger reliably"
+          for kw in ("clone", "fork", "GitHub"):
+              assert kw.lower() in desc.lower(), f"description missing keyword: {kw}"
+          print("Skill validation passed")
+          PY

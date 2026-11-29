@@ -292,14 +292,15 @@ create forks.
 
 Contribution mode:
 
-- resolves the input as the upstream project
-- determines the fork owner
-- creates or reuses the fork
-- clones `<forkOwner>/<repo>` into the upstream OSS path
+- resolves the input as the upstream project (including pasted PR/issue/tree URLs and Enterprise hosts)
+- refuses archived repositories unless `--force` is passed
+- determines the fork owner (case-insensitively)
+- creates or reuses the fork (respecting `--fork-name` if set)
+- clones `<forkOwner>/<forkName>` into the upstream OSS path (using `smart-clone.sshAlias` directly when set, or `gh`'s configured `git_protocol`)
 - sets `origin` to the fork
-- sets `upstream` to the original project
+- sets `upstream` to the original project and disables push to `upstream` (`pushurl = no_push`) by default
+- runs `gh repo set-default upstream` and fetches `upstream`
 - optionally sets local `user.name` and `user.email`
-- optionally rewrites `origin` to an SSH alias URL
 
 Configure contribution defaults with git config:
 
@@ -308,12 +309,25 @@ git config --global smart-clone.forkOwner OWNER_OR_ORG
 git config --global smart-clone.gitName "Example Name"
 git config --global smart-clone.gitEmail person@example.com
 git config --global smart-clone.sshAlias github.com-work
+git config --global smart-clone.protectUpstreamPush true # default; set false to allow pushing to upstream
 ```
 
-Use a one-off fork owner:
+> **Tip: Per-directory git identity with `includeIf`**
+>
+> `gh auth switch` handles GitHub account switching and `gh config set git_protocol` handles HTTPS vs SSH. Because `gh-smart-clone` guarantees deterministic roots (`~/Code/<org>/` and `~/Code/oss/`), you can also use git's native `includeIf` in `~/.gitconfig` to apply commit identity automatically across an entire org or OSS boundary:
+>
+> ```ini
+> [includeIf "gitdir:~/Code/oss/"]
+>   path = ~/.gitconfig-oss
+> [includeIf "gitdir:~/Code/my-company/"]
+>   path = ~/.gitconfig-work
+> ```
+
+Use a one-off fork owner or custom fork name:
 
 ```sh
 gh smart-clone --contribute --fork-owner OWNER_OR_ORG contoso/cli
+gh smart-clone --contribute --fork-name contoso-cli contoso/cli
 ```
 
 If the fork owner differs from the authenticated `gh` user, `gh-smart-clone`
@@ -365,9 +379,78 @@ Forward raw `git clone` flags after `--`:
 gh smart-clone YOUR_USERNAME/widgets -- --depth=1
 ```
 
+Paste any GitHub URL (repo, PR, issue, tree/blob, SSH, or GitHub Enterprise):
+
+```sh
+gh smart-clone --oss https://github.com/contoso/cli/pull/42
+gh smart-clone git@github.com:YOUR_USERNAME/widgets.git
+```
+
+Emit machine-readable JSON for scripts and AI agents:
+
+```sh
+gh smart-clone --contribute --dry-run --json contoso/cli
+gh smart-clone --oss --json contoso/cli
+```
+
+### Workspace Commands
+
+`gh-smart-clone` also inspects the workspace it manages—completely offline and read-only:
+
+#### Locate a Checkout
+
+Find where a repository already lives across first-party, `oss/`, and `--group` folders (accepts `owner/repo`, fork slugs, or pasted GitHub URLs):
+
+```sh
+gh smart-clone locate contoso/cli
+gh smart-clone locate https://github.com/contoso/cli/pull/42
+gh smart-clone locate --json contoso/cli
+```
+
+#### List Managed Repositories
+
+```sh
+gh smart-clone list
+gh smart-clone list --oss
+gh smart-clone list --first-party --json
+```
+
+#### Audit Workspace Health (`doctor`)
+
+Verify that checkouts match the canonical layout, have `origin` configured, protect `upstream` from accidental pushes, set `gh`'s default repo to `upstream`, and match configured contribution identity/SSH alias settings:
+
+```sh
+gh smart-clone doctor
+gh smart-clone doctor ~/Code/oss/contoso/cli
+gh smart-clone doctor --json
+```
+
+`doctor` exits `0` when healthy and `1` when findings exist, printing exact remediation commands for each finding.
+
+#### Shell Integration (`init`)
+
+Generate a clone-and-`cd` wrapper (`gsc` by default) and tab completions for `bash`, `zsh`, or `fish`:
+
+```sh
+eval "$(gh smart-clone init zsh)"
+# or bash: eval "$(gh smart-clone init bash)"
+# or fish: gh smart-clone init fish | source
+
+# Clone (or locate) and cd directly into the checkout:
+gsc --oss contoso/cli
+gsc locate contoso/cli
+```
+
 ## Options
 
 ```text
+COMMANDS
+  locate [flags] <repository>     Find local checkout(s) across prefixes and groups.
+  list   [flags]                  List repositories in your managed workspace roots.
+  doctor [flags] [path]           Audit checkouts against workspace semantics.
+  init   [--cmd <name>] <shell>   Print shell integration (cd helper + completions).
+
+FLAGS
 -P, --prefix <path>             Clone root. Defaults to GH_SMART_CLONE_PREFIX,
                                 then git config smart-clone.prefix, then ~/Code.
 -g, --group <path>              Organizational subfolder placed between owner
@@ -383,13 +466,17 @@ gh smart-clone YOUR_USERNAME/widgets -- --depth=1
     --fork-owner <owner>        Account or org that should own contribution
                                 forks. Defaults to smart-clone.forkOwner,
                                 then the authenticated gh user.
+    --fork-name <name>          Custom repository name for the contribution fork.
+                                Defaults to the upstream repository name.
     --no-fork                   Do not create a fork. Require it to exist.
     --reconfigure               Reconfigure an existing contribution checkout
                                 instead of cloning.
+    --force                     Proceed with --contribute on an archived repo.
     --fork-placement <policy>   Where forks are placed: upstream or fork.
                                 Defaults to upstream.
     --dry-run                   Print what would happen without cloning.
     --print-path                Print the destination path without cloning.
+    --json                      Emit machine-readable JSON output.
     --no-upstream               Pass through to gh repo clone.
     --upstream-remote-name <n>  Pass through to gh repo clone.
 -h, --help                      Show help.

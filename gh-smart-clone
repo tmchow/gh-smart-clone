@@ -1,14 +1,23 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-VERSION="0.4.0"
+VERSION="0.5.0"
 
 usage() {
   cat <<'HELP_TEXT'
-Clone GitHub repositories into a canonical owner/repo directory.
+Clone GitHub repositories into a canonical owner/repo directory and inspect
+your local workspace layout.
 
 USAGE
   gh smart-clone [flags] <repository> [-- <git-clone-flags>...]
+  gh smart-clone <command> [flags] [args...]
+
+COMMANDS
+  locate [flags] <repository>     Find local checkout(s) across prefixes and groups.
+  list   [flags]                  List repositories in your managed workspace roots.
+  doctor [flags] [path]           Audit checkouts against workspace semantics.
+  init   [--cmd <name>] <shell>   Print shell integration (cd helper + completions)
+                                  for bash, zsh, or fish.
 
 EXAMPLES
   gh smart-clone tmchow/foo
@@ -18,10 +27,12 @@ EXAMPLES
   gh smart-clone --group illo tmchow/illo-website
   gh smart-clone --contribute stablyai/orca
   gh smart-clone --contribute --reconfigure stablyai/orca
-  gh smart-clone --oss-prefix ~/src/external anthropics/claude-code
-  gh smart-clone --prefix ~/Developer tmchow/orca
-  gh smart-clone --fork-placement fork tmchow/orca
-  gh smart-clone --dry-run tmchow/orca
+  gh smart-clone --oss https://github.com/stablyai/orca/pull/42
+  gh smart-clone --dry-run --json tmchow/orca
+  gh smart-clone locate stablyai/orca
+  gh smart-clone list --oss
+  gh smart-clone doctor
+  eval "$(gh smart-clone init zsh)"
 
 FLAGS
   -P, --prefix <path>             Clone root. Defaults to GH_SMART_CLONE_PREFIX,
@@ -40,13 +51,17 @@ FLAGS
       --fork-owner <owner>        Account or org that should own contribution
                                   forks. Defaults to smart-clone.forkOwner,
                                   then the authenticated gh user.
+      --fork-name <name>          Custom repository name for the contribution fork.
+                                  Defaults to the upstream repository name.
       --no-fork                   Do not create a fork. Require it to exist.
       --reconfigure               Reconfigure an existing contribution checkout
                                   instead of cloning.
+      --force                     Proceed with --contribute on an archived repo.
       --fork-placement <policy>   Where forks are placed: upstream or fork.
                                   Defaults to upstream.
       --dry-run                   Print what would happen without cloning.
       --print-path                Print the destination path without cloning.
+      --json                      Emit machine-readable JSON output.
       --no-upstream               Pass through to gh repo clone.
       --upstream-remote-name <n>  Pass through to gh repo clone.
   -h, --help                      Show this help.
@@ -57,7 +72,7 @@ NOTES
   but the clone source remains the repository you requested. That keeps:
 
     origin   -> your fork
-    upstream -> the original repository
+    upstream -> the original repository (push-protected by default)
 
   while placing the checkout under the project identity you actually navigate by.
 
@@ -75,12 +90,53 @@ die() {
   exit 1
 }
 
+warn() {
+  printf 'gh-smart-clone: warning: %s\n' "$*" >&2
+}
+
+note() {
+  printf 'gh-smart-clone: note: %s\n' "$*" >&2
+}
+
+to_lower() {
+  printf '%s' "$1" | tr '[:upper:]' '[:lower:]'
+}
+
+eq_ci() {
+  [[ "$(to_lower "$1")" == "$(to_lower "$2")" ]]
+}
+
 expand_tilde() {
   case "${1:-}" in
     \~) printf '%s\n' "$HOME" ;;
     \~/*) printf '%s/%s\n' "$HOME" "${1#~/}" ;;
     *) printf '%s\n' "$1" ;;
   esac
+}
+
+strip_trailing_slashes() {
+  local p="$1"
+  while [[ "$p" == */ && "$p" != "/" ]]; do
+    p="${p%/}"
+  done
+  printf '%s\n' "$p"
+}
+
+resolve_abs_path() {
+  local p
+  p="$(strip_trailing_slashes "$(expand_tilde "$1")")"
+  if [[ -d "$p" ]]; then
+    (cd "$p" && pwd -P)
+    return 0
+  fi
+  case "$p" in
+    /*) printf '%s\n' "$p" ;;
+    *) printf '%s/%s\n' "$(pwd -P)" "${p#./}" ;;
+  esac
+}
+
+shell_quote() {
+  printf '%q' "$1"
 }
 
 validate_group() {
@@ -96,16 +152,20 @@ validate_group() {
   esac
 }
 
+git_config_get() {
+  git config --get "$1" 2>/dev/null || true
+}
+
 default_prefix() {
   if [[ -n "${GH_SMART_CLONE_PREFIX:-}" ]]; then
-    expand_tilde "$GH_SMART_CLONE_PREFIX"
+    strip_trailing_slashes "$(expand_tilde "$GH_SMART_CLONE_PREFIX")"
     return
   fi
 
   local configured
-  configured="$(git config --get smart-clone.prefix 2>/dev/null || true)"
+  configured="$(git_config_get smart-clone.prefix)"
   if [[ -n "$configured" ]]; then
-    expand_tilde "$configured"
+    strip_trailing_slashes "$(expand_tilde "$configured")"
     return
   fi
 
@@ -116,29 +176,203 @@ default_oss_prefix() {
   local normal_prefix="$1"
 
   if [[ -n "${GH_SMART_CLONE_OSS_PREFIX:-}" ]]; then
-    expand_tilde "$GH_SMART_CLONE_OSS_PREFIX"
+    strip_trailing_slashes "$(expand_tilde "$GH_SMART_CLONE_OSS_PREFIX")"
     return
   fi
 
   local configured
-  configured="$(git config --get smart-clone.ossPrefix 2>/dev/null || true)"
+  configured="$(git_config_get smart-clone.ossPrefix)"
   if [[ -n "$configured" ]]; then
-    expand_tilde "$configured"
+    strip_trailing_slashes "$(expand_tilde "$configured")"
     return
   fi
 
   printf '%s/oss\n' "$normal_prefix"
 }
 
-git_config_get() {
-  git config --get "$1" 2>/dev/null || true
+write_path_file() {
+  local dest="$1"
+  if [[ -n "${GH_SMART_CLONE_PATH_FILE:-}" ]]; then
+    printf '%s\n' "$dest" >"$GH_SMART_CLONE_PATH_FILE"
+  fi
+}
+
+# Normalize a repository selector (owner/repo, URL, PR/issue/tree/blob URL,
+# SSH URL, or enterprise HOST/owner/repo).
+# Outputs: <host>|<gh-selector>|<owner/repo>|<explicit-host>
+normalize_repo_selector() {
+  local raw="$1"
+  local default_host="${GH_HOST:-github.com}"
+  local host="$default_host"
+  local explicit_host="false"
+  local rest=""
+  local owner=""
+  local repo=""
+
+  # Strip query string and fragment if URL-like
+  case "$raw" in
+    http://*|https://*|ssh://*)
+      raw="${raw%%\?*}"
+      raw="${raw%%#*}"
+      ;;
+  esac
+
+  # Trim trailing slashes
+  while [[ "$raw" == */ ]]; do
+    raw="${raw%/}"
+  done
+
+  local authority=""
+  case "$raw" in
+    https://*|http://*)
+      rest="${raw#*://}"
+      if [[ "$rest" != */* ]]; then
+        printf '%s|%s||%s\n' "$host" "$raw" "$explicit_host"
+        return 0
+      fi
+      authority="${rest%%/*}"
+      rest="${rest#*/}"
+      host="${authority#*@}"
+      host="${host%%:*}"
+      explicit_host="true"
+      ;;
+    ssh://*)
+      rest="${raw#ssh://}"
+      if [[ "$rest" != */* ]]; then
+        printf '%s|%s||%s\n' "$host" "$raw" "$explicit_host"
+        return 0
+      fi
+      authority="${rest%%/*}"
+      rest="${rest#*/}"
+      host="${authority#*@}"
+      host="${host%%:*}"
+      explicit_host="true"
+      ;;
+    *@*:*)
+      host="${raw#*@}"
+      host="${host%%:*}"
+      explicit_host="true"
+      rest="${raw#*:}"
+      ;;
+    */*/*)
+      # Could be HOST/OWNER/REPO(/...) if first segment looks like a hostname
+      local first="${raw%%/*}"
+      if [[ "$first" == *.* ]]; then
+        host="${first%%:*}"
+        explicit_host="true"
+        rest="${raw#*/}"
+      else
+        rest="$raw"
+      fi
+      ;;
+    */*)
+      rest="$raw"
+      ;;
+    *)
+      # Let gh resolve bare repo names or fail cleanly
+      printf '%s|%s||%s\n' "$host" "$raw" "$explicit_host"
+      return 0
+      ;;
+  esac
+
+  # Extract first two path segments (owner and repo), stripping deep paths like /pull/123
+  if [[ "$rest" != */* ]]; then
+    printf '%s|%s||%s\n' "$host" "$raw" "$explicit_host"
+    return 0
+  fi
+  owner="${rest%%/*}"
+  rest="${rest#*/}"
+  repo="${rest%%/*}"
+  repo="${repo%.git}"
+
+  if [[ -z "$owner" || -z "$repo" ]]; then
+    printf '%s|%s||%s\n' "$host" "$raw" "$explicit_host"
+    return 0
+  fi
+
+  local slug="$owner/$repo"
+  local selector="$slug"
+  if ! eq_ci "$host" "github.com"; then
+    selector="$host/$slug"
+  fi
+
+  printf '%s|%s|%s|%s\n' "$host" "$selector" "$slug" "$explicit_host"
+}
+
+# Extract host and owner/repo slug from a git remote URL (HTTPS, SSH, or SSH alias).
+# Outputs: <host>|<slug>
+remote_url_to_host_and_slug() {
+  local url="$1"
+  local parsed host slug
+  parsed="$(normalize_repo_selector "$url")"
+  IFS='|' read -r host _ slug _ <<<"$parsed"
+  printf '%s|%s\n' "$host" "$slug"
+}
+
+# Extract owner/repo slug from a git remote URL (HTTPS, SSH, or SSH alias).
+# Outputs empty string if not parseable.
+remote_url_to_slug() {
+  local url="$1"
+  local parsed slug
+  parsed="$(remote_url_to_host_and_slug "$url")"
+  IFS='|' read -r _ slug <<<"$parsed"
+  printf '%s\n' "$slug"
+}
+
+resolve_git_protocol() {
+  local host="$1"
+  local proto=""
+
+  proto="$(gh config get git_protocol --host "$host" 2>/dev/null || true)"
+  if [[ -z "$proto" ]]; then
+    proto="$(gh config get git_protocol 2>/dev/null || true)"
+  fi
+
+  case "$proto" in
+    ssh) printf 'ssh\n' ;;
+    *) printf 'https\n' ;;
+  esac
+}
+
+repo_remote_url() {
+  local host="$1"
+  local protocol="$2"
+  local repo="$3"
+
+  if [[ "$protocol" == "ssh" ]]; then
+    printf 'git@%s:%s.git\n' "$host" "$repo"
+  else
+    printf 'https://%s/%s.git\n' "$host" "$repo"
+  fi
+}
+
+gh_repo_ref() {
+  local host="$1"
+  local repo="$2"
+  if [[ "$host" != "github.com" ]]; then
+    printf '%s/%s\n' "$host" "$repo"
+  else
+    printf '%s\n' "$repo"
+  fi
 }
 
 repo_info() {
   local repo="$1"
   local template
-  template='{{.nameWithOwner}}{{"\t"}}{{.isFork}}{{"\t"}}{{if .parent}}{{.parent.owner.login}}/{{.parent.name}}{{end}}{{"\n"}}'
-  gh repo view "$repo" --json nameWithOwner,isFork,parent --template "$template"
+  template='{{.nameWithOwner}}|{{.isFork}}|{{if .parent}}{{.parent.owner.login}}/{{.parent.name}}{{end}}|{{.viewerPermission}}|{{.isArchived}}{{"\n"}}'
+  gh repo view "$repo" --json nameWithOwner,isFork,parent,viewerPermission,isArchived --template "$template"
+}
+
+parse_repo_info() {
+  # Support both current '|' format and legacy tab-separated fake outputs
+  local info="$1"
+  if [[ "$info" == *"|"* ]]; then
+    IFS='|' read -r RI_NAME RI_IS_FORK RI_PARENT RI_PERMISSION RI_ARCHIVED <<<"$info"
+  else
+    IFS=$'\t' read -r RI_NAME RI_IS_FORK RI_PARENT <<<"$info"
+    RI_PERMISSION=""
+    RI_ARCHIVED="false"
+  fi
 }
 
 remote_set() {
@@ -146,31 +380,73 @@ remote_set() {
   local name="$2"
   local url="$3"
 
-  if git -C "$dest" remote get-url "$name" >/dev/null 2>&1; then
+  if git -C "$dest" config --get "remote.$name.url" >/dev/null 2>&1; then
     git -C "$dest" remote set-url "$name" "$url"
   else
     git -C "$dest" remote add "$name" "$url"
   fi
 }
 
+is_git_repo_root() {
+  local dest="$1"
+  [[ -d "$dest" ]] || return 1
+  local top abs_dest
+  top="$(git -C "$dest" rev-parse --show-toplevel 2>/dev/null || true)"
+  [[ -n "$top" ]] || return 1
+  abs_dest="$(cd "$dest" && pwd -P)"
+  [[ "$top" == "$abs_dest" ]]
+}
+
 ensure_git_repo() {
   local dest="$1"
-  if ! git -C "$dest" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+  if ! is_git_repo_root "$dest"; then
     die "destination exists but is not a git repository: $dest"
   fi
 }
 
+protect_upstream_push_enabled() {
+  local setting
+  setting="$(git_config_get smart-clone.protectUpstreamPush)"
+  [[ "${setting:-true}" != "false" ]]
+}
+
+upstream_push_is_protected() {
+  local dest="$1"
+  local pushurls
+  pushurls="$(git -C "$dest" config --get-all remote.upstream.pushurl 2>/dev/null || true)"
+  [[ "$pushurls" == "no_push" ]]
+}
+
 configure_contribution_checkout() {
   local dest="$1"
-  local fork_repo="$2"
-  local upstream_repo="$3"
-  local origin_url="$4"
-  local git_name="$5"
-  local git_email="$6"
+  local upstream_url="$2"
+  local origin_url="$3"
+  local git_name="$4"
+  local git_email="$5"
+  local host="${6:-github.com}"
 
   ensure_git_repo "$dest"
   remote_set "$dest" origin "$origin_url"
-  remote_set "$dest" upstream "https://github.com/$upstream_repo.git"
+  remote_set "$dest" upstream "$upstream_url"
+
+  if protect_upstream_push_enabled; then
+    git -C "$dest" config --replace-all remote.upstream.pushurl no_push
+  else
+    git -C "$dest" config --unset-all remote.upstream.pushurl '^no_push$' 2>/dev/null || true
+  fi
+
+  if ! (cd "$dest" && gh repo set-default upstream >/dev/null 2>&1); then
+    git -C "$dest" config remote.upstream.gh-resolved base
+  fi
+
+  git -C "$dest" config smart-clone.mode contribute
+  git -C "$dest" config smart-clone.host "$host"
+  if [[ -n "${canonical_repo:-}" ]]; then
+    git -C "$dest" config smart-clone.canonical "$canonical_repo"
+  fi
+  if [[ -n "${fork_repo:-}" ]]; then
+    git -C "$dest" config smart-clone.origin "$fork_repo"
+  fi
 
   if [[ -n "$git_name" ]]; then
     git -C "$dest" config user.name "$git_name"
@@ -178,11 +454,19 @@ configure_contribution_checkout() {
   if [[ -n "$git_email" ]]; then
     git -C "$dest" config user.email "$git_email"
   fi
+
+  if ! GIT_TERMINAL_PROMPT=0 git -C "$dest" fetch upstream >/dev/null 2>&1; then
+    local fetch_msg="could not fetch upstream (run 'git -C $dest fetch upstream' when online)"
+    warnings+=("$fetch_msg")
+    if [[ "${json_mode:-false}" != true ]]; then
+      warn "$fetch_msg"
+    fi
+  fi
 }
 
 existing_checkout_error() {
   local dest="$1"
-  if git -C "$dest" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+  if is_git_repo_root "$dest"; then
     printf 'gh-smart-clone: destination already exists: %s\n' "$dest" >&2
     printf 'gh-smart-clone: current remotes:\n' >&2
     git -C "$dest" remote -v >&2 || true
@@ -191,8 +475,53 @@ existing_checkout_error() {
   die "destination already exists and is not a git repository: $dest"
 }
 
+check_existing_non_contribute_checkout() {
+  local dest="$1"
+  local expected_host="$2"
+  local requested_repo="$3"
+
+  if ! is_git_repo_root "$dest"; then
+    die "destination already exists and is not a git repository: $dest"
+  fi
+
+  local existing_origin parsed origin_host origin_slug recorded_host cfg_ssh_alias
+  existing_origin="$(git -C "$dest" config --get remote.origin.url 2>/dev/null || true)"
+  recorded_host="$(git -C "$dest" config --local --get smart-clone.host 2>/dev/null || true)"
+  cfg_ssh_alias="$(git_config_get smart-clone.sshAlias)"
+  origin_host=""
+  origin_slug=""
+  if [[ -n "$existing_origin" ]]; then
+    parsed="$(remote_url_to_host_and_slug "$existing_origin")"
+    IFS='|' read -r origin_host origin_slug <<<"$parsed"
+    if [[ -n "$cfg_ssh_alias" && -n "$origin_host" ]] && eq_ci "$origin_host" "$cfg_ssh_alias"; then
+      origin_host="${recorded_host:-github.com}"
+    fi
+  fi
+
+  if [[ -n "$origin_slug" && -n "$origin_host" ]] && \
+     eq_ci "$origin_host" "$expected_host" && \
+     eq_ci "$origin_slug" "$requested_repo"; then
+    return 0
+  fi
+
+  printf 'gh-smart-clone: destination already exists with a different remote: %s\n' "$dest" >&2
+  printf 'gh-smart-clone: current remotes:\n' >&2
+  git -C "$dest" remote -v >&2 || true
+  die "refusing to overwrite existing repository at $dest"
+}
+
+get_auth_login() {
+  local host="$1"
+  if [[ "$host" != "github.com" ]]; then
+    gh api user --hostname "$host" --jq .login
+  else
+    gh api user --jq .login
+  fi
+}
+
 resolve_fork_owner() {
   local explicit="$1"
+  local auth_login="$2"
   local configured
 
   if [[ -n "$explicit" ]]; then
@@ -206,60 +535,100 @@ resolve_fork_owner() {
     return
   fi
 
-  gh api user --jq .login
+  printf '%s\n' "$auth_login"
 }
 
 fork_info_or_empty() {
+  local fork_ref="$1"
+  repo_info "$fork_ref" 2>/dev/null || true
+}
+
+# Inspect fork info without exiting; sets FORK_CHECK_STATE to:
+#   valid | missing | non_fork | wrong_parent
+# and FORK_CHECK_DETAIL to a human explanation on conflict.
+inspect_fork_info() {
   local fork_repo="$1"
-  repo_info "$fork_repo" 2>/dev/null || true
+  local upstream_repo="$2"
+  local info="$3"
+
+  FORK_CHECK_STATE="missing"
+  FORK_CHECK_DETAIL=""
+
+  if [[ -z "$info" ]]; then
+    return 0
+  fi
+
+  parse_repo_info "$info"
+  if [[ -z "$RI_NAME" ]]; then
+    return 0
+  fi
+  if [[ "$RI_IS_FORK" != "true" ]]; then
+    FORK_CHECK_STATE="non_fork"
+    FORK_CHECK_DETAIL="$fork_repo exists but is not a fork"
+    return 0
+  fi
+  if ! eq_ci "$RI_PARENT" "$upstream_repo"; then
+    FORK_CHECK_STATE="wrong_parent"
+    FORK_CHECK_DETAIL="$fork_repo is a fork of $RI_PARENT, not $upstream_repo"
+    return 0
+  fi
+
+  FORK_CHECK_STATE="valid"
 }
 
 validate_existing_fork() {
   local fork_repo="$1"
   local upstream_repo="$2"
   local info="$3"
-  local resolved_repo is_fork parent_repo
 
-  IFS=$'\t' read -r resolved_repo is_fork parent_repo <<<"$info"
-  if [[ -z "$resolved_repo" ]]; then
-    return 1
-  fi
-  if [[ "$is_fork" != "true" ]]; then
-    die "$fork_repo exists but is not a fork"
-  fi
-  if [[ "$parent_repo" != "$upstream_repo" ]]; then
-    die "$fork_repo is a fork of $parent_repo, not $upstream_repo"
-  fi
-  return 0
+  inspect_fork_info "$fork_repo" "$upstream_repo" "$info"
+  case "$FORK_CHECK_STATE" in
+    valid) return 0 ;;
+    missing) return 1 ;;
+    non_fork|wrong_parent) die "$FORK_CHECK_DETAIL" ;;
+  esac
 }
 
 wait_for_fork() {
-  local fork_repo="$1"
-  local upstream_repo="$2"
-  local info
+  local fork_ref="$1"
+  local fork_repo="$2"
+  local upstream_repo="$3"
+  local info delay
 
-  for _ in 1 2 3 4 5; do
-    info="$(fork_info_or_empty "$fork_repo")"
+  for delay in 0 1 1 2 2 3 4 5 6 6; do
+    if [[ "$delay" -gt 0 ]]; then
+      sleep "$delay"
+    fi
+    info="$(fork_info_or_empty "$fork_ref")"
     if validate_existing_fork "$fork_repo" "$upstream_repo" "$info"; then
       return 0
     fi
-    sleep 1
   done
 
   die "fork was requested but $fork_repo was not available yet"
 }
 
 ensure_fork() {
-  local upstream_repo="$1"
-  local fork_owner="$2"
-  local fork_repo="$3"
-  local auth_login="$4"
-  local no_fork="$5"
-  local info fork_cmd
+  local host="$1"
+  local upstream_repo="$2"
+  local fork_owner="$3"
+  local fork_repo="$4"
+  local fork_name="$5"
+  local upstream_name="$6"
+  local auth_login="$7"
+  local no_fork="$8"
+  local json_mode="$9"
+  local info fork_ref upstream_ref fork_cmd
 
-  info="$(fork_info_or_empty "$fork_repo")"
+  fork_ref="$(gh_repo_ref "$host" "$fork_repo")"
+  upstream_ref="$(gh_repo_ref "$host" "$upstream_repo")"
+
+  info="$(fork_info_or_empty "$fork_ref")"
   if validate_existing_fork "$fork_repo" "$upstream_repo" "$info"; then
-    printf 'Using existing fork %s\n' "$fork_repo"
+    if [[ "$json_mode" != true ]]; then
+      printf 'Using existing fork %s\n' "$fork_repo"
+    fi
+    FORK_CREATED=false
     return
   fi
 
@@ -267,14 +636,1053 @@ ensure_fork() {
     die "required fork does not exist: $fork_repo"
   fi
 
-  fork_cmd=(gh repo fork "$upstream_repo" --default-branch-only --clone=false)
-  if [[ "$fork_owner" != "$auth_login" ]]; then
+  fork_cmd=(gh repo fork "$upstream_ref" --default-branch-only --clone=false)
+  if ! eq_ci "$fork_owner" "$auth_login"; then
     fork_cmd+=(--org "$fork_owner")
   fi
+  if [[ "$fork_name" != "$upstream_name" ]]; then
+    fork_cmd+=(--fork-name "$fork_name")
+  fi
 
-  "${fork_cmd[@]}"
-  wait_for_fork "$fork_repo" "$upstream_repo"
+  if [[ "$json_mode" == true ]]; then
+    "${fork_cmd[@]}" >&2
+  else
+    "${fork_cmd[@]}"
+  fi
+  wait_for_fork "$fork_ref" "$fork_repo" "$upstream_repo"
+  FORK_CREATED=true
 }
+
+# Pure Bash JSON encoding helpers (Bash 3.2 compatible, no jq required)
+json_escape() {
+  local s="$1"
+  s="${s//\\/\\\\}"
+  s="${s//\"/\\\"}"
+  s="${s//$'\t'/\\t}"
+  s="${s//$'\r'/\\r}"
+  s="${s//$'\n'/\\n}"
+  printf '%s' "$s"
+}
+
+json_str() {
+  printf '"%s"' "$(json_escape "$1")"
+}
+
+json_str_or_null() {
+  if [[ -n "$1" ]]; then
+    json_str "$1"
+  else
+    printf 'null'
+  fi
+}
+
+json_bool() {
+  if [[ "$1" == "true" ]]; then
+    printf 'true'
+  else
+    printf 'false'
+  fi
+}
+
+json_string_array() {
+  local first=true
+  local item
+  printf '['
+  for item in "$@"; do
+    if [[ "$first" == true ]]; then
+      first=false
+    else
+      printf ','
+    fi
+    json_str "$item"
+  done
+  printf ']'
+}
+
+# ============================================================================
+# Workspace scanning helpers (used by list, locate, doctor)
+# ============================================================================
+
+SCAN_RESULTS=()
+
+scan_repos_under() {
+  local dir="$1"
+  local max_depth="${2:-32}"
+  local skip_dir="${3:-}"
+  [[ "$max_depth" -gt 0 ]] || return 0
+  [[ -d "$dir" ]] || return 0
+
+  local entry base
+  for entry in "$dir"/* "$dir"/.[!.]* "$dir"/..?*; do
+    [[ -d "$entry" ]] || continue
+    base="${entry##*/}"
+    [[ "$base" != ".git" ]] || continue
+    if [[ -n "$skip_dir" ]] && { [[ "$entry" == "$skip_dir" ]] || [[ "$entry" -ef "$skip_dir" ]]; }; then
+      continue
+    fi
+    if [[ -L "$entry" ]]; then
+      continue
+    fi
+    if [[ -e "$entry/.git" ]]; then
+      SCAN_RESULTS+=("$entry")
+      continue
+    fi
+    scan_repos_under "$entry" "$((max_depth - 1))" "$skip_dir"
+  done
+}
+
+# Parse a checkout's path relative to its workspace root.
+# Sets: REL_OWNER, REL_GROUP, REL_REPO
+parse_relative_layout() {
+  local root="$1"
+  local repo_path="$2"
+  local rel="${repo_path#"$root"/}"
+
+  REL_OWNER=""
+  REL_GROUP=""
+  REL_REPO=""
+
+  if [[ "$rel" == "$repo_path" || "$rel" != */* ]]; then
+    REL_REPO="$(basename "$repo_path")"
+    return 0
+  fi
+
+  REL_OWNER="${rel%%/*}"
+  local rest="${rel#*/}"
+  if [[ "$rest" == */* ]]; then
+    REL_REPO="${rest##*/}"
+    REL_GROUP="${rest%/*}"
+  else
+    REL_REPO="$rest"
+    REL_GROUP=""
+  fi
+}
+
+# Inspect a single local git repo checkout (offline, read-only).
+# Sets: INFO_WORKSPACE, INFO_MODE, INFO_RECORDED_MODE, INFO_OWNER, INFO_GROUP,
+#       INFO_REPO, INFO_ORIGIN, INFO_UPSTREAM, INFO_ORIGIN_HOST,
+#       INFO_UPSTREAM_HOST, INFO_ORIGIN_SLUG, INFO_UPSTREAM_SLUG,
+#       INFO_CANONICAL, INFO_RECORDED_HOST, INFO_RECORDED_CANONICAL
+inspect_local_repo() {
+  local root="$1"
+  local workspace="$2"
+  local repo_path="$3"
+
+  parse_relative_layout "$root" "$repo_path"
+  INFO_WORKSPACE="$workspace"
+  INFO_OWNER="$REL_OWNER"
+  INFO_GROUP="$REL_GROUP"
+  INFO_REPO="$REL_REPO"
+
+  INFO_ORIGIN="$(git -C "$repo_path" config --get remote.origin.url 2>/dev/null || true)"
+  INFO_UPSTREAM="$(git -C "$repo_path" config --get remote.upstream.url 2>/dev/null || true)"
+  INFO_RECORDED_HOST="$(git -C "$repo_path" config --local --get smart-clone.host 2>/dev/null || true)"
+  local raw_recorded_canonical recorded_origin
+  raw_recorded_canonical="$(git -C "$repo_path" config --local --get smart-clone.canonical 2>/dev/null || true)"
+  recorded_origin="$(git -C "$repo_path" config --local --get smart-clone.origin 2>/dev/null || true)"
+  INFO_RECORDED_MODE="$(git -C "$repo_path" config --local --get smart-clone.mode 2>/dev/null || true)"
+
+  INFO_ORIGIN_HOST=""
+  INFO_UPSTREAM_HOST=""
+  INFO_ORIGIN_SLUG=""
+  INFO_UPSTREAM_SLUG=""
+  local parsed
+  if [[ -n "$INFO_ORIGIN" ]]; then
+    parsed="$(remote_url_to_host_and_slug "$INFO_ORIGIN")"
+    IFS='|' read -r INFO_ORIGIN_HOST INFO_ORIGIN_SLUG <<<"$parsed"
+  fi
+  if [[ -n "$INFO_UPSTREAM" ]]; then
+    parsed="$(remote_url_to_host_and_slug "$INFO_UPSTREAM")"
+    IFS='|' read -r INFO_UPSTREAM_HOST INFO_UPSTREAM_SLUG <<<"$parsed"
+  fi
+
+  # Only trust recorded canonical identity when origin still matches the origin it was recorded for
+  # (distinguishes a fork cloned with --no-upstream from stale metadata after repointing origin).
+  INFO_RECORDED_CANONICAL=""
+  if [[ -n "$raw_recorded_canonical" && -n "$recorded_origin" && -n "$INFO_ORIGIN_SLUG" ]] && \
+     eq_ci "$INFO_ORIGIN_SLUG" "$recorded_origin" && \
+     ! eq_ci "$raw_recorded_canonical" "$INFO_ORIGIN_SLUG"; then
+    INFO_RECORDED_CANONICAL="$raw_recorded_canonical"
+  fi
+
+  if [[ -n "$INFO_UPSTREAM_SLUG" ]]; then
+    INFO_CANONICAL="$INFO_UPSTREAM_SLUG"
+  elif [[ -n "$INFO_RECORDED_CANONICAL" ]]; then
+    INFO_CANONICAL="$INFO_RECORDED_CANONICAL"
+  elif [[ -n "$INFO_ORIGIN_SLUG" ]]; then
+    INFO_CANONICAL="$INFO_ORIGIN_SLUG"
+  elif [[ -n "$INFO_OWNER" && -n "$INFO_REPO" ]]; then
+    INFO_CANONICAL="$INFO_OWNER/$INFO_REPO"
+  else
+    INFO_CANONICAL="$INFO_REPO"
+  fi
+
+  case "$INFO_RECORDED_MODE" in
+    contribute|oss|first-party)
+      INFO_MODE="$INFO_RECORDED_MODE"
+      ;;
+    *)
+      if [[ "$workspace" == "oss" ]]; then
+        INFO_MODE="oss"
+      else
+        INFO_MODE="first-party"
+      fi
+      ;;
+  esac
+}
+
+collect_workspace_repos() {
+  local main_root="$1"
+  local oss_root="$2"
+  local scope="$3" # all | first-party | oss
+
+  WORKSPACE_ITEMS=() # Each entry: "<workspace>|<root>|<path>"
+  local repo
+
+  if [[ "$scope" == "all" || "$scope" == "first-party" ]]; then
+    SCAN_RESULTS=()
+    scan_repos_under "$main_root" 32 "$oss_root"
+    if ((${#SCAN_RESULTS[@]})); then
+      for repo in "${SCAN_RESULTS[@]}"; do
+        WORKSPACE_ITEMS+=("first-party|$main_root|$repo")
+      done
+    fi
+  fi
+
+  if [[ "$scope" == "all" || "$scope" == "oss" ]]; then
+    SCAN_RESULTS=()
+    scan_repos_under "$oss_root" 32 ""
+    if ((${#SCAN_RESULTS[@]})); then
+      for repo in "${SCAN_RESULTS[@]}"; do
+        WORKSPACE_ITEMS+=("oss|$oss_root|$repo")
+      done
+    fi
+  fi
+}
+
+# ============================================================================
+# Subcommand: list
+# ============================================================================
+
+usage_list() {
+  cat <<'HELP_TEXT'
+List repositories in your managed workspace roots.
+
+USAGE
+  gh smart-clone list [flags]
+
+FLAGS
+  -P, --prefix <path>       Main clone root.
+      --oss-prefix <path>   OSS clone root.
+      --oss                 Only list OSS/external repositories.
+      --first-party         Only list first-party repositories.
+      --json                Emit machine-readable JSON array.
+  -h, --help                Show this help.
+HELP_TEXT
+}
+
+cmd_list() {
+  local prefix=""
+  local oss_prefix=""
+  local scope="all"
+  local json_mode=false
+
+  while (($#)); do
+    case "$1" in
+      -h|--help)
+        usage_list
+        exit 0
+        ;;
+      -P|--prefix)
+        shift
+        [[ $# -gt 0 ]] || die "--prefix requires a path"
+        prefix="$1"
+        ;;
+      --prefix=*)
+        prefix="${1#--prefix=}"
+        ;;
+      --oss-prefix)
+        shift
+        [[ $# -gt 0 ]] || die "--oss-prefix requires a path"
+        oss_prefix="$1"
+        ;;
+      --oss-prefix=*)
+        oss_prefix="${1#--oss-prefix=}"
+        ;;
+      --oss|--external)
+        scope="oss"
+        ;;
+      --first-party)
+        scope="first-party"
+        ;;
+      --json)
+        json_mode=true
+        ;;
+      -*)
+        die "unknown flag for list: $1"
+        ;;
+      *)
+        die "unexpected argument for list: $1"
+        ;;
+    esac
+    shift
+  done
+
+  prefix="$(resolve_abs_path "${prefix:-$(default_prefix)}")"
+  oss_prefix="$(resolve_abs_path "${oss_prefix:-$(default_oss_prefix "$prefix")}")"
+
+  collect_workspace_repos "$prefix" "$oss_prefix" "$scope"
+
+  if [[ "$json_mode" == true ]]; then
+    local first=true item ws root repo_path
+    printf '['
+    if ((${#WORKSPACE_ITEMS[@]})); then
+      for item in "${WORKSPACE_ITEMS[@]}"; do
+        IFS='|' read -r ws root repo_path <<<"$item"
+        inspect_local_repo "$root" "$ws" "$repo_path"
+        if [[ "$first" == true ]]; then
+          first=false
+        else
+          printf ','
+        fi
+        printf '{"mode":%s,"workspace":%s,"canonical":%s,"owner":%s,"group":%s,"repo":%s,"path":%s,"origin":%s,"upstream":%s}' \
+          "$(json_str "$INFO_MODE")" \
+          "$(json_str "$INFO_WORKSPACE")" \
+          "$(json_str "$INFO_CANONICAL")" \
+          "$(json_str_or_null "$INFO_OWNER")" \
+          "$(json_str_or_null "$INFO_GROUP")" \
+          "$(json_str "$INFO_REPO")" \
+          "$(json_str "$repo_path")" \
+          "$(json_str_or_null "$INFO_ORIGIN")" \
+          "$(json_str_or_null "$INFO_UPSTREAM")"
+      done
+    fi
+    printf ']\n'
+    return 0
+  fi
+
+  if ((!${#WORKSPACE_ITEMS[@]})); then
+    printf 'No repositories found.\n'
+    return 0
+  fi
+
+  local item ws root repo_path group_label
+  for item in "${WORKSPACE_ITEMS[@]}"; do
+    IFS='|' read -r ws root repo_path <<<"$item"
+    inspect_local_repo "$root" "$ws" "$repo_path"
+    group_label=""
+    if [[ -n "$INFO_GROUP" ]]; then
+      group_label=" [group:$INFO_GROUP]"
+    fi
+    printf '%-12s %-36s %s%s\n' "$INFO_MODE" "$INFO_CANONICAL" "$repo_path" "$group_label"
+  done
+}
+
+# ============================================================================
+# Subcommand: locate
+# ============================================================================
+
+usage_locate() {
+  cat <<'HELP_TEXT'
+Find local checkout(s) of a repository across main, OSS, and grouped folders.
+
+USAGE
+  gh smart-clone locate [flags] <repository>
+
+FLAGS
+  -P, --prefix <path>       Main clone root.
+      --oss-prefix <path>   OSS clone root.
+      --oss                 Only search OSS/external repositories.
+      --first-party         Only search first-party repositories.
+      --json                Emit machine-readable JSON array.
+  -h, --help                Show this help.
+HELP_TEXT
+}
+
+cmd_locate() {
+  local prefix=""
+  local oss_prefix=""
+  local scope="all"
+  local json_mode=false
+  local query=""
+
+  while (($#)); do
+    case "$1" in
+      -h|--help)
+        usage_locate
+        exit 0
+        ;;
+      -P|--prefix)
+        shift
+        [[ $# -gt 0 ]] || die "--prefix requires a path"
+        prefix="$1"
+        ;;
+      --prefix=*)
+        prefix="${1#--prefix=}"
+        ;;
+      --oss-prefix)
+        shift
+        [[ $# -gt 0 ]] || die "--oss-prefix requires a path"
+        oss_prefix="$1"
+        ;;
+      --oss-prefix=*)
+        oss_prefix="${1#--oss-prefix=}"
+        ;;
+      --oss|--external)
+        scope="oss"
+        ;;
+      --first-party)
+        scope="first-party"
+        ;;
+      --json)
+        json_mode=true
+        ;;
+      -*)
+        die "unknown flag for locate: $1"
+        ;;
+      *)
+        if [[ -n "$query" ]]; then
+          die "unexpected extra argument for locate: $1"
+        fi
+        query="$1"
+        ;;
+    esac
+    shift
+  done
+
+  [[ -n "$query" ]] || die "locate requires a repository argument"
+
+  local parsed q_host q_slug
+  parsed="$(normalize_repo_selector "$query")"
+  IFS='|' read -r q_host _ q_slug _ <<<"$parsed"
+  local target="${q_slug:-$query}"
+
+  prefix="$(resolve_abs_path "${prefix:-$(default_prefix)}")"
+  oss_prefix="$(resolve_abs_path "${oss_prefix:-$(default_oss_prefix "$prefix")}")"
+
+  local cfg_ssh_alias
+  cfg_ssh_alias="$(git_config_get smart-clone.sshAlias)"
+
+  collect_workspace_repos "$prefix" "$oss_prefix" "$scope"
+
+  local matches=()
+  local item ws root repo_path path_slug matched eff_origin_host eff_upstream_host
+  if ((${#WORKSPACE_ITEMS[@]})); then
+    for item in "${WORKSPACE_ITEMS[@]}"; do
+      IFS='|' read -r ws root repo_path <<<"$item"
+      inspect_local_repo "$root" "$ws" "$repo_path"
+      path_slug=""
+      if [[ -n "$INFO_OWNER" && -n "$INFO_REPO" ]]; then
+        path_slug="$INFO_OWNER/$INFO_REPO"
+      fi
+
+      eff_origin_host="$INFO_ORIGIN_HOST"
+      if [[ -n "$cfg_ssh_alias" && -n "$eff_origin_host" ]] && eq_ci "$eff_origin_host" "$cfg_ssh_alias"; then
+        eff_origin_host="${INFO_RECORDED_HOST:-${INFO_UPSTREAM_HOST:-github.com}}"
+      fi
+      eff_upstream_host="${INFO_UPSTREAM_HOST:-$INFO_RECORDED_HOST}"
+      local eff_recorded_host="${INFO_RECORDED_HOST:-$eff_origin_host}"
+
+      matched=false
+      if [[ "$target" == */* ]]; then
+        if { [[ -n "$INFO_UPSTREAM_SLUG" && -n "$eff_upstream_host" ]] && eq_ci "$eff_upstream_host" "$q_host" && eq_ci "$INFO_UPSTREAM_SLUG" "$target"; } || \
+           { [[ -n "$INFO_ORIGIN_SLUG" ]] && { { [[ -n "$eff_origin_host" ]] && eq_ci "$eff_origin_host" "$q_host"; } || { [[ -n "$INFO_ORIGIN_HOST" ]] && eq_ci "$INFO_ORIGIN_HOST" "$q_host"; }; } && eq_ci "$INFO_ORIGIN_SLUG" "$target"; } || \
+           { [[ -n "$INFO_RECORDED_CANONICAL" && -n "$eff_recorded_host" ]] && eq_ci "$eff_recorded_host" "$q_host" && eq_ci "$INFO_RECORDED_CANONICAL" "$target"; } || \
+           { [[ -z "$INFO_ORIGIN_SLUG" && -z "$INFO_UPSTREAM_SLUG" && -n "$path_slug" ]] && eq_ci "$path_slug" "$target"; }; then
+          matched=true
+        fi
+      else
+        if eq_ci "$INFO_REPO" "$target"; then
+          matched=true
+        fi
+      fi
+
+      if [[ "$matched" == true ]]; then
+        matches+=("$item")
+      fi
+    done
+  fi
+
+  if ((!${#matches[@]})); then
+    if [[ "$json_mode" == true ]]; then
+      printf '[]\n'
+    else
+      printf 'gh-smart-clone: no local checkout found for %s\n' "$target" >&2
+    fi
+    exit 1
+  fi
+
+  if ((${#matches[@]} == 1)); then
+    local first_match="${matches[0]}"
+    IFS='|' read -r _ _ first_path <<<"$first_match"
+    write_path_file "$first_path"
+  fi
+
+  if [[ "$json_mode" == true ]]; then
+    local first=true
+    printf '['
+    for item in "${matches[@]}"; do
+      IFS='|' read -r ws root repo_path <<<"$item"
+      inspect_local_repo "$root" "$ws" "$repo_path"
+      if [[ "$first" == true ]]; then
+        first=false
+      else
+        printf ','
+      fi
+      printf '{"mode":%s,"workspace":%s,"canonical":%s,"owner":%s,"group":%s,"repo":%s,"path":%s,"origin":%s,"upstream":%s}' \
+        "$(json_str "$INFO_MODE")" \
+        "$(json_str "$INFO_WORKSPACE")" \
+        "$(json_str "$INFO_CANONICAL")" \
+        "$(json_str_or_null "$INFO_OWNER")" \
+        "$(json_str_or_null "$INFO_GROUP")" \
+        "$(json_str "$INFO_REPO")" \
+        "$(json_str "$repo_path")" \
+        "$(json_str_or_null "$INFO_ORIGIN")" \
+        "$(json_str_or_null "$INFO_UPSTREAM")"
+    done
+    printf ']\n'
+    return 0
+  fi
+
+  for item in "${matches[@]}"; do
+    IFS='|' read -r ws root repo_path <<<"$item"
+    printf '%s\n' "$repo_path"
+  done
+}
+
+# ============================================================================
+# Subcommand: doctor
+# ============================================================================
+
+usage_doctor() {
+  cat <<'HELP_TEXT'
+Audit checkouts against gh-smart-clone workspace semantics (read-only).
+
+USAGE
+  gh smart-clone doctor [flags] [path]
+
+FLAGS
+  -P, --prefix <path>       Main clone root.
+      --oss-prefix <path>   OSS clone root.
+      --oss                 Only audit OSS/external repositories.
+      --first-party         Only audit first-party repositories.
+      --json                Emit machine-readable JSON report.
+  -h, --help                Show this help.
+HELP_TEXT
+}
+
+audit_repo() {
+  local root="$1"
+  local ws="$2"
+  local repo_path="$3"
+  local cfg_ssh_alias="$4"
+  local cfg_git_name="$5"
+  local cfg_git_email="$6"
+  local protect_push="$7"
+  local default_oss_root="$8"
+
+  inspect_local_repo "$root" "$ws" "$repo_path"
+
+  AUDIT_FINDING_CODES=()
+  AUDIT_FINDING_MSGS=()
+  AUDIT_FINDING_FIXES=()
+
+  local q_repo_path
+  q_repo_path="$(shell_quote "$repo_path")"
+
+  # 1. Missing origin remote
+  if [[ -z "$INFO_ORIGIN" ]]; then
+    AUDIT_FINDING_CODES+=("missing-origin")
+    AUDIT_FINDING_MSGS+=("repository has no 'origin' remote")
+    AUDIT_FINDING_FIXES+=("git -C $q_repo_path remote add origin <url>")
+  fi
+
+  # 2. Path identity vs canonical remote (skip if contribute checkout lost upstream remote)
+  if [[ -n "$INFO_OWNER" && -n "$INFO_REPO" && "$INFO_CANONICAL" == */* ]] && \
+     ! { [[ "$INFO_MODE" == "contribute" && -z "$INFO_UPSTREAM" ]]; }; then
+    local canon_owner="${INFO_CANONICAL%%/*}"
+    local canon_repo="${INFO_CANONICAL#*/}"
+    local target_dir="$root/$canon_owner/$canon_repo"
+    if [[ -n "$INFO_GROUP" ]]; then
+      target_dir="$root/$canon_owner/$INFO_GROUP/$canon_repo"
+    fi
+    local q_target_dir q_target_parent move_fix
+    q_target_dir="$(shell_quote "$target_dir")"
+    q_target_parent="$(shell_quote "$(dirname "$target_dir")")"
+    if [[ -e "$target_dir" ]]; then
+      move_fix="destination $q_target_dir already exists; reconcile checkouts before removing $q_repo_path"
+    else
+      move_fix="mkdir -p $q_target_parent && mv $q_repo_path $q_target_dir"
+    fi
+    if ! eq_ci "$INFO_OWNER/$INFO_REPO" "$canon_owner/$canon_repo"; then
+      if [[ -n "$INFO_UPSTREAM_SLUG" && -n "$INFO_ORIGIN_SLUG" ]] && eq_ci "$INFO_OWNER/$INFO_REPO" "$INFO_ORIGIN_SLUG"; then
+        AUDIT_FINDING_CODES+=("fork-path-mismatch")
+        AUDIT_FINDING_MSGS+=("fork is placed under fork owner ($INFO_OWNER/$INFO_REPO) instead of upstream ($INFO_UPSTREAM_SLUG)")
+        AUDIT_FINDING_FIXES+=("$move_fix")
+      else
+        AUDIT_FINDING_CODES+=("path-mismatch")
+        AUDIT_FINDING_MSGS+=("path identity ($INFO_OWNER/$INFO_REPO) does not match canonical remote ($INFO_CANONICAL)")
+        AUDIT_FINDING_FIXES+=("$move_fix")
+      fi
+    fi
+  fi
+
+  # 3. Upstream default check (when upstream remote is configured)
+  if [[ -n "$INFO_UPSTREAM" ]]; then
+    local gh_resolved
+    gh_resolved="$(git -C "$repo_path" config --get remote.upstream.gh-resolved 2>/dev/null || true)"
+    if [[ "$gh_resolved" != "base" ]]; then
+      AUDIT_FINDING_CODES+=("gh-default-not-upstream")
+      AUDIT_FINDING_MSGS+=("gh default repository is not set to upstream")
+      AUDIT_FINDING_FIXES+=("(cd $q_repo_path && gh repo set-default upstream)")
+    fi
+  fi
+
+  # 3b. Pre-v0.5 oss/ checkout with upstream remote and no recorded smart-clone.mode
+  if [[ "$ws" == "oss" && -n "$INFO_UPSTREAM" && -z "$INFO_RECORDED_MODE" ]]; then
+    AUDIT_FINDING_CODES+=("untracked-oss-mode")
+    AUDIT_FINDING_MSGS+=("oss checkout has an upstream remote without smart-clone.mode (pre-v0.5 checkout); record whether it is inspection or contribution")
+    AUDIT_FINDING_FIXES+=("git -C $q_repo_path config smart-clone.mode oss # or run gh smart-clone --contribute --reconfigure $(shell_quote "${INFO_UPSTREAM_SLUG:-$INFO_CANONICAL}")")
+  fi
+
+  # 4. Contribution checkout checks (explicitly recorded contribution mode)
+  if [[ "$INFO_MODE" == "contribute" ]]; then
+    local reconfigure_slug="${INFO_UPSTREAM_SLUG:-${INFO_RECORDED_CANONICAL:-$INFO_OWNER/$INFO_REPO}}"
+    local reconfigure_host="${INFO_UPSTREAM_HOST:-$INFO_RECORDED_HOST}"
+    local reconfigure_target="$reconfigure_slug"
+    if [[ -n "$reconfigure_host" ]] && ! eq_ci "$reconfigure_host" "github.com"; then
+      reconfigure_target="$reconfigure_host/$reconfigure_slug"
+    fi
+
+    local reconfigure_cmd="gh smart-clone --contribute --reconfigure"
+    if [[ -n "$root" && "$root" != "$default_oss_root" ]]; then
+      reconfigure_cmd+=" --oss-prefix $(shell_quote "$root")"
+    fi
+    if [[ -n "$INFO_GROUP" ]]; then
+      reconfigure_cmd+=" --group $(shell_quote "$INFO_GROUP")"
+    fi
+    if [[ "$INFO_ORIGIN_SLUG" == */* ]]; then
+      local orig_owner="${INFO_ORIGIN_SLUG%%/*}"
+      local orig_repo="${INFO_ORIGIN_SLUG#*/}"
+      local up_repo="${reconfigure_slug#*/}"
+      if [[ -n "$orig_owner" ]]; then
+        reconfigure_cmd+=" --fork-owner $(shell_quote "$orig_owner")"
+      fi
+      if [[ -n "$orig_repo" && -n "$up_repo" ]] && ! eq_ci "$orig_repo" "$up_repo"; then
+        reconfigure_cmd+=" --fork-name $(shell_quote "$orig_repo")"
+      fi
+    fi
+    reconfigure_cmd+=" $(shell_quote "$reconfigure_target")"
+
+    if [[ -z "$INFO_UPSTREAM" ]]; then
+      AUDIT_FINDING_CODES+=("missing-upstream")
+      AUDIT_FINDING_MSGS+=("contribution checkout is missing its 'upstream' remote")
+      AUDIT_FINDING_FIXES+=("$reconfigure_cmd")
+    elif [[ "$protect_push" == true ]] && ! upstream_push_is_protected "$repo_path"; then
+      AUDIT_FINDING_CODES+=("upstream-push-unprotected")
+      AUDIT_FINDING_MSGS+=("upstream remote allows push (set pushurl to no_push to guard against accidental pushes)")
+      AUDIT_FINDING_FIXES+=("git -C $q_repo_path config --replace-all remote.upstream.pushurl no_push")
+    fi
+
+    if [[ -n "$cfg_ssh_alias" && "$INFO_ORIGIN" != "git@$cfg_ssh_alias:"* ]]; then
+      AUDIT_FINDING_CODES+=("ssh-alias-mismatch")
+      AUDIT_FINDING_MSGS+=("origin does not use configured sshAlias ($cfg_ssh_alias)")
+      AUDIT_FINDING_FIXES+=("$reconfigure_cmd")
+    fi
+
+    if [[ -n "$cfg_git_name" ]]; then
+      local local_name
+      local_name="$(git -C "$repo_path" config --local --get user.name 2>/dev/null || true)"
+      if [[ "$local_name" != "$cfg_git_name" ]]; then
+        AUDIT_FINDING_CODES+=("identity-mismatch")
+        AUDIT_FINDING_MSGS+=("local user.name (${local_name:-unset}) differs from smart-clone.gitName ($cfg_git_name)")
+        AUDIT_FINDING_FIXES+=("$reconfigure_cmd")
+      fi
+    fi
+
+    if [[ -n "$cfg_git_email" ]]; then
+      local local_email
+      local_email="$(git -C "$repo_path" config --local --get user.email 2>/dev/null || true)"
+      if [[ "$local_email" != "$cfg_git_email" ]]; then
+        AUDIT_FINDING_CODES+=("identity-mismatch")
+        AUDIT_FINDING_MSGS+=("local user.email (${local_email:-unset}) differs from smart-clone.gitEmail ($cfg_git_email)")
+        AUDIT_FINDING_FIXES+=("$reconfigure_cmd")
+      fi
+    fi
+  fi
+}
+
+cmd_doctor() {
+  local prefix=""
+  local oss_prefix=""
+  local scope="all"
+  local json_mode=false
+  local target_path=""
+
+  while (($#)); do
+    case "$1" in
+      -h|--help)
+        usage_doctor
+        exit 0
+        ;;
+      -P|--prefix)
+        shift
+        [[ $# -gt 0 ]] || die "--prefix requires a path"
+        prefix="$1"
+        ;;
+      --prefix=*)
+        prefix="${1#--prefix=}"
+        ;;
+      --oss-prefix)
+        shift
+        [[ $# -gt 0 ]] || die "--oss-prefix requires a path"
+        oss_prefix="$1"
+        ;;
+      --oss-prefix=*)
+        oss_prefix="${1#--oss-prefix=}"
+        ;;
+      --oss|--external)
+        scope="oss"
+        ;;
+      --first-party)
+        scope="first-party"
+        ;;
+      --json)
+        json_mode=true
+        ;;
+      -*)
+        die "unknown flag for doctor: $1"
+        ;;
+      *)
+        if [[ -n "$target_path" ]]; then
+          die "unexpected extra argument for doctor: $1"
+        fi
+        target_path="$1"
+        ;;
+    esac
+    shift
+  done
+
+  local default_main_root default_oss_root
+  default_main_root="$(resolve_abs_path "$(default_prefix)")"
+  default_oss_root="$(resolve_abs_path "$(default_oss_prefix "$default_main_root")")"
+
+  prefix="$(resolve_abs_path "${prefix:-$(default_prefix)}")"
+  oss_prefix="$(resolve_abs_path "${oss_prefix:-$(default_oss_prefix "$prefix")}")"
+
+  local cfg_ssh_alias cfg_git_name cfg_git_email protect_push
+  cfg_ssh_alias="$(git_config_get smart-clone.sshAlias)"
+  cfg_git_name="$(git_config_get smart-clone.gitName)"
+  cfg_git_email="$(git_config_get smart-clone.gitEmail)"
+  if protect_upstream_push_enabled; then
+    protect_push=true
+  else
+    protect_push=false
+  fi
+
+  if [[ -n "$target_path" ]]; then
+    target_path="$(strip_trailing_slashes "$(expand_tilde "$target_path")")"
+    [[ -d "$target_path" ]] || die "path does not exist: $target_path"
+    target_path="$(cd "$target_path" && pwd -P)"
+    if ! git -C "$target_path" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+      die "destination exists but is not a git repository: $target_path"
+    fi
+    local top
+    top="$(git -C "$target_path" rev-parse --show-toplevel)"
+    if [[ "$top" == "$oss_prefix/"* ]]; then
+      WORKSPACE_ITEMS=("oss|$oss_prefix|$top")
+    elif [[ "$top" == "$prefix/"* ]]; then
+      WORKSPACE_ITEMS=("first-party|$prefix|$top")
+    else
+      WORKSPACE_ITEMS=("unknown|$(dirname "$top")|$top")
+    fi
+  else
+    collect_workspace_repos "$prefix" "$oss_prefix" "$scope"
+  fi
+
+  local checked=0
+  local healthy=0
+  local total_issues=0
+  local results_json=""
+  local first_res=true
+  local item ws root repo_path i status
+
+  if ((${#WORKSPACE_ITEMS[@]})); then
+    for item in "${WORKSPACE_ITEMS[@]}"; do
+      IFS='|' read -r ws root repo_path <<<"$item"
+      audit_repo "$root" "$ws" "$repo_path" "$cfg_ssh_alias" "$cfg_git_name" "$cfg_git_email" "$protect_push" "$default_oss_root"
+      checked=$((checked + 1))
+
+      if ((!${#AUDIT_FINDING_CODES[@]})); then
+        healthy=$((healthy + 1))
+        status="ok"
+      else
+        total_issues=$((total_issues + ${#AUDIT_FINDING_CODES[@]}))
+        status="warn"
+      fi
+
+      if [[ "$json_mode" == true ]]; then
+        local findings_json="["
+        if ((${#AUDIT_FINDING_CODES[@]})); then
+          for ((i = 0; i < ${#AUDIT_FINDING_CODES[@]}; i++)); do
+            if ((i > 0)); then
+              findings_json+=","
+            fi
+            findings_json+="$(printf '{"code":%s,"message":%s,"fix":%s}' \
+              "$(json_str "${AUDIT_FINDING_CODES[$i]}")" \
+              "$(json_str "${AUDIT_FINDING_MSGS[$i]}")" \
+              "$(json_str "${AUDIT_FINDING_FIXES[$i]}")")"
+          done
+        fi
+        findings_json+="]"
+
+        if [[ "$first_res" == true ]]; then
+          first_res=false
+        else
+          results_json+=","
+        fi
+        results_json+="$(printf '{"path":%s,"mode":%s,"canonical":%s,"status":%s,"findings":%s}' \
+          "$(json_str "$repo_path")" \
+          "$(json_str "$INFO_MODE")" \
+          "$(json_str "$INFO_CANONICAL")" \
+          "$(json_str "$status")" \
+          "$findings_json")"
+      else
+        if [[ "$status" == "ok" ]]; then
+          printf 'ok   %s (%s)\n' "$repo_path" "$INFO_MODE"
+        else
+          printf 'warn %s (%s)\n' "$repo_path" "$INFO_MODE"
+          for ((i = 0; i < ${#AUDIT_FINDING_CODES[@]}; i++)); do
+            printf '  [%s] %s\n' "${AUDIT_FINDING_CODES[$i]}" "${AUDIT_FINDING_MSGS[$i]}"
+            printf '    fix: %s\n' "${AUDIT_FINDING_FIXES[$i]}"
+          done
+        fi
+      fi
+    done
+  fi
+
+  if [[ "$json_mode" == true ]]; then
+    printf '{"checked":%d,"healthy":%d,"issues":%d,"results":[%s]}\n' \
+      "$checked" "$healthy" "$total_issues" "$results_json"
+  else
+    printf 'Checked %d repository(ies): %d healthy, %d issue(s)\n' "$checked" "$healthy" "$total_issues"
+  fi
+
+  if ((total_issues > 0)); then
+    exit 1
+  fi
+}
+
+# ============================================================================
+# Subcommand: init
+# ============================================================================
+
+usage_init() {
+  cat <<'HELP_TEXT'
+Print shell integration (clone-and-cd wrapper and completions).
+
+USAGE
+  gh smart-clone init [--cmd <name>] <bash|zsh|fish>
+
+EXAMPLES
+  eval "$(gh smart-clone init zsh)"
+  eval "$(gh smart-clone init bash)"
+  gh smart-clone init fish | source
+
+FLAGS
+      --cmd <name>   Wrapper function name (default: gsc).
+  -h, --help         Show this help.
+HELP_TEXT
+}
+
+cmd_init() {
+  local shell_name=""
+  local cmd_name="gsc"
+
+  while (($#)); do
+    case "$1" in
+      -h|--help)
+        usage_init
+        exit 0
+        ;;
+      --cmd)
+        shift
+        [[ $# -gt 0 ]] || die "--cmd requires a function name"
+        cmd_name="$1"
+        ;;
+      --cmd=*)
+        cmd_name="${1#--cmd=}"
+        ;;
+      -*)
+        die "unknown flag for init: $1"
+        ;;
+      *)
+        if [[ -n "$shell_name" ]]; then
+          die "unexpected extra argument for init: $1"
+        fi
+        shell_name="$1"
+        ;;
+    esac
+    shift
+  done
+
+  [[ -n "$shell_name" ]] || die "init requires a shell name: bash, zsh, or fish"
+  case "$cmd_name" in
+    *[!a-zA-Z0-9_-]*|"")
+      die "--cmd must be a valid shell function name: $cmd_name"
+      ;;
+  esac
+
+  case "$shell_name" in
+    bash)
+      cat <<EOF
+# gh-smart-clone shell integration (bash)
+${cmd_name}() {
+  local path_file target status
+  path_file="\$(mktemp "\${TMPDIR:-/tmp}/gh-smart-clone.XXXXXX")"
+  GH_SMART_CLONE_PATH_FILE="\$path_file" command gh smart-clone "\$@"
+  status=\$?
+  if [[ \$status -eq 0 && -s "\$path_file" ]]; then
+    target="\$(cat "\$path_file")"
+    if [[ -d "\$target" ]]; then
+      cd "\$target" || return 1
+    fi
+  fi
+  rm -f "\$path_file"
+  return \$status
+}
+
+_${cmd_name}_complete() {
+  local cur="\${COMP_WORDS[COMP_CWORD]}"
+  local opts="locate list doctor init --prefix --group --oss --external --oss-prefix --contribute --fork-owner --fork-name --no-fork --reconfigure --force --fork-placement --dry-run --print-path --json --no-upstream --upstream-remote-name --help --version"
+  COMPREPLY=( \$(compgen -W "\$opts" -- "\$cur") )
+}
+complete -F _${cmd_name}_complete ${cmd_name}
+EOF
+      ;;
+    zsh)
+      cat <<EOF
+# gh-smart-clone shell integration (zsh)
+${cmd_name}() {
+  local path_file target exit_status
+  path_file="\$(mktemp "\${TMPDIR:-/tmp}/gh-smart-clone.XXXXXX")"
+  GH_SMART_CLONE_PATH_FILE="\$path_file" command gh smart-clone "\$@"
+  exit_status=\$?
+  if [[ \$exit_status -eq 0 && -s "\$path_file" ]]; then
+    target="\$(cat "\$path_file")"
+    if [[ -d "\$target" ]]; then
+      cd "\$target" || return 1
+    fi
+  fi
+  rm -f "\$path_file"
+  return \$exit_status
+}
+
+_${cmd_name}_complete() {
+  local -a opts
+  opts=(
+    'locate:Find local checkout(s) across prefixes and groups'
+    'list:List repositories in your managed workspace roots'
+    'doctor:Audit checkouts against workspace semantics'
+    'init:Print shell integration'
+    '--prefix:Clone root'
+    '--group:Organizational subfolder'
+    '--oss:Use OSS/external clone root'
+    '--external:Alias for --oss'
+    '--oss-prefix:OSS clone root'
+    '--contribute:Create or reuse contribution fork'
+    '--fork-owner:Owner for contribution fork'
+    '--fork-name:Custom name for contribution fork'
+    '--no-fork:Require fork to exist'
+    '--reconfigure:Reconfigure existing contribution checkout'
+    '--force:Proceed on archived repository'
+    '--fork-placement:upstream or fork'
+    '--dry-run:Preview without cloning'
+    '--print-path:Print destination path only'
+    '--json:Emit JSON output'
+    '--no-upstream:Pass through to gh repo clone'
+    '--upstream-remote-name:Pass through to gh repo clone'
+    '--help:Show help'
+    '--version:Show version'
+  )
+  _describe 'gh-smart-clone' opts
+}
+compdef _${cmd_name}_complete ${cmd_name} 2>/dev/null || true
+EOF
+      ;;
+    fish)
+      cat <<EOF
+# gh-smart-clone shell integration (fish)
+function ${cmd_name} --description 'gh smart-clone with automatic cd'
+  set -l path_file (mktemp (set -q TMPDIR; and echo \$TMPDIR; or echo /tmp)/gh-smart-clone.XXXXXX)
+  command env GH_SMART_CLONE_PATH_FILE="\$path_file" gh smart-clone \$argv
+  set -l exit_status \$status
+  if test \$exit_status -eq 0; and test -s "\$path_file"
+    set -l target (cat "\$path_file")
+    if test -d "\$target"
+      cd "\$target"
+    end
+  end
+  rm -f "\$path_file"
+  return \$exit_status
+end
+
+complete -c ${cmd_name} -f -a 'locate list doctor init'
+complete -c ${cmd_name} -l prefix -r -d 'Clone root'
+complete -c ${cmd_name} -s g -l group -r -d 'Organizational subfolder'
+complete -c ${cmd_name} -l oss -d 'Use OSS/external clone root'
+complete -c ${cmd_name} -l external -d 'Alias for --oss'
+complete -c ${cmd_name} -l oss-prefix -r -d 'OSS clone root'
+complete -c ${cmd_name} -l contribute -d 'Create or reuse contribution fork'
+complete -c ${cmd_name} -l fork-owner -r -d 'Owner for contribution fork'
+complete -c ${cmd_name} -l fork-name -r -d 'Custom name for contribution fork'
+complete -c ${cmd_name} -l no-fork -d 'Require fork to exist'
+complete -c ${cmd_name} -l reconfigure -d 'Reconfigure existing contribution checkout'
+complete -c ${cmd_name} -l force -d 'Proceed on archived repository'
+complete -c ${cmd_name} -l fork-placement -r -a 'upstream fork' -d 'Fork placement policy'
+complete -c ${cmd_name} -l dry-run -d 'Preview without cloning'
+complete -c ${cmd_name} -l print-path -d 'Print destination path only'
+complete -c ${cmd_name} -l json -d 'Emit JSON output'
+complete -c ${cmd_name} -l help -d 'Show help'
+complete -c ${cmd_name} -l version -d 'Show version'
+EOF
+      ;;
+    *)
+      die "unsupported shell: $shell_name (expected bash, zsh, or fish)"
+      ;;
+  esac
+}
+
+# ============================================================================
+# Subcommand dispatch
+# ============================================================================
+
+case "${1:-}" in
+  list)
+    shift
+    cmd_list "$@"
+    exit 0
+    ;;
+  locate)
+    shift
+    cmd_locate "$@"
+    exit 0
+    ;;
+  doctor)
+    shift
+    cmd_doctor "$@"
+    exit 0
+    ;;
+  init)
+    shift
+    cmd_init "$@"
+    exit 0
+    ;;
+esac
+
+# ============================================================================
+# Primary clone / --oss / --contribute command
+# ============================================================================
 
 prefix=""
 group=""
@@ -283,11 +1691,14 @@ oss_prefix=""
 oss_mode=false
 contribute=false
 fork_owner=""
+fork_name=""
 no_fork=false
 reconfigure=false
+force=false
 fork_placement="upstream"
 dry_run=false
 print_path=false
+json_mode=false
 repo_arg=""
 clone_flags=()
 git_clone_flags=()
@@ -345,11 +1756,22 @@ while (($#)); do
     --fork-owner=*)
       fork_owner="${1#--fork-owner=}"
       ;;
+    --fork-name)
+      shift
+      [[ $# -gt 0 ]] || die "--fork-name requires a repository name"
+      fork_name="$1"
+      ;;
+    --fork-name=*)
+      fork_name="${1#--fork-name=}"
+      ;;
     --no-fork)
       no_fork=true
       ;;
     --reconfigure)
       reconfigure=true
+      ;;
+    --force)
+      force=true
       ;;
     --fork-placement)
       shift
@@ -364,6 +1786,9 @@ while (($#)); do
       ;;
     --print-path)
       print_path=true
+      ;;
+    --json)
+      json_mode=true
       ;;
     --no-upstream)
       clone_flags+=("$1")
@@ -405,26 +1830,40 @@ esac
 
 if [[ "$contribute" != true ]]; then
   [[ -z "$fork_owner" ]] || die "--fork-owner can only be used with --contribute"
+  [[ -z "$fork_name" ]] || die "--fork-name can only be used with --contribute"
   [[ "$no_fork" == false ]] || die "--no-fork can only be used with --contribute"
   [[ "$reconfigure" == false ]] || die "--reconfigure can only be used with --contribute"
+  [[ "$force" == false ]] || die "--force can only be used with --contribute"
 fi
 
 if [[ "$contribute" == true && ${#clone_flags[@]} -gt 0 ]]; then
   die "--no-upstream and --upstream-remote-name are not supported with --contribute"
 fi
 
+if [[ -n "$fork_name" && "$fork_name" == */* ]]; then
+  die "--fork-name must be a repository name without '/': $fork_name"
+fi
+
 if ! command -v gh >/dev/null 2>&1; then
   die "GitHub CLI 'gh' is required"
 fi
 
-prefix="$(expand_tilde "${prefix:-$(default_prefix)}")"
+prefix="$(strip_trailing_slashes "$(expand_tilde "${prefix:-$(default_prefix)}")")"
 if [[ "$oss_mode" == true ]]; then
-  prefix="$(expand_tilde "${oss_prefix:-$(default_oss_prefix "$prefix")}")"
+  prefix="$(strip_trailing_slashes "$(expand_tilde "${oss_prefix:-$(default_oss_prefix "$prefix")}")")"
 fi
 
-repo_info="$(repo_info "$repo_arg")"
+parsed_selector="$(normalize_repo_selector "$repo_arg")"
+IFS='|' read -r repo_host normalized_repo _ _ <<<"$parsed_selector"
+export GH_HOST="$repo_host"
 
-IFS=$'\t' read -r requested_repo is_fork parent_repo <<<"$repo_info"
+raw_repo_info="$(repo_info "$normalized_repo")"
+parse_repo_info "$raw_repo_info"
+requested_repo="$RI_NAME"
+is_fork="$RI_IS_FORK"
+parent_repo="$RI_PARENT"
+viewer_permission="$RI_PERMISSION"
+is_archived="${RI_ARCHIVED:-false}"
 
 [[ -n "$requested_repo" ]] || die "could not resolve repository: $repo_arg"
 
@@ -432,6 +1871,12 @@ canonical_repo="$requested_repo"
 if [[ "$contribute" == true ]]; then
   if [[ "$is_fork" == "true" && -n "$parent_repo" ]]; then
     canonical_repo="$parent_repo"
+    parent_info="$(repo_info "$(gh_repo_ref "$repo_host" "$parent_repo")" 2>/dev/null || true)"
+    if [[ -n "$parent_info" ]]; then
+      parse_repo_info "$parent_info"
+      viewer_permission="$RI_PERMISSION"
+      is_archived="${RI_ARCHIVED:-false}"
+    fi
   fi
 elif [[ "$fork_placement" == "upstream" && "$is_fork" == "true" && -n "$parent_repo" ]]; then
   canonical_repo="$parent_repo"
@@ -448,21 +1893,35 @@ else
 fi
 
 if [[ "$print_path" == true ]]; then
-  printf '%s\n' "$destination"
+  if [[ "$json_mode" == true ]]; then
+    printf '{"destination":%s,"canonical":%s,"repository":%s,"host":%s,"group":%s}\n' \
+      "$(json_str "$destination")" \
+      "$(json_str "$canonical_repo")" \
+      "$(json_str "$requested_repo")" \
+      "$(json_str "$repo_host")" \
+      "$(json_str_or_null "$group")"
+  else
+    printf '%s\n' "$destination"
+  fi
   exit 0
 fi
 
+warnings=()
+
 if [[ "$contribute" == true ]]; then
-  fork_owner="$(resolve_fork_owner "$fork_owner")"
+  auth_login="$(get_auth_login "$repo_host")"
+  fork_owner="$(resolve_fork_owner "$fork_owner" "$auth_login")"
   [[ -n "$fork_owner" ]] || die "could not determine fork owner"
 
-  if [[ "$owner" == "$fork_owner" ]]; then
+  if eq_ci "$owner" "$fork_owner"; then
     die "upstream owner is the configured fork owner ($fork_owner); use normal clone/--oss instead"
   fi
 
-  auth_login="$(gh api user --jq .login)"
-  fork_repo="$fork_owner/$name"
-  origin_url="https://github.com/$fork_repo.git"
+  resolved_fork_name="${fork_name:-$name}"
+  fork_repo="$fork_owner/$resolved_fork_name"
+  git_protocol="$(resolve_git_protocol "$repo_host")"
+  origin_url="$(repo_remote_url "$repo_host" "$git_protocol" "$fork_repo")"
+  upstream_url="$(repo_remote_url "$repo_host" "$git_protocol" "$canonical_repo")"
   ssh_alias="$(git_config_get smart-clone.sshAlias)"
   git_name="$(git_config_get smart-clone.gitName)"
   git_email="$(git_config_get smart-clone.gitEmail)"
@@ -471,17 +1930,92 @@ if [[ "$contribute" == true ]]; then
     origin_url="git@$ssh_alias:$fork_repo.git"
   fi
 
+  if protect_upstream_push_enabled; then
+    upstream_push_protected=true
+  else
+    upstream_push_protected=false
+  fi
+
+  if [[ "$is_archived" == "true" ]]; then
+    warnings+=("$canonical_repo is archived")
+  fi
+  if [[ "$is_fork" != "true" ]] && [[ "$viewer_permission" == "WRITE" || "$viewer_permission" == "MAINTAIN" || "$viewer_permission" == "ADMIN" ]]; then
+    warnings+=("you already have $viewer_permission access to $canonical_repo")
+  fi
+
+  dest_exists=false
+  if [[ -e "$destination" ]]; then
+    dest_exists=true
+  fi
+
   if [[ "$dry_run" == true ]]; then
+    fork_ref="$(gh_repo_ref "$repo_host" "$fork_repo")"
+    dry_fork_info="$(fork_info_or_empty "$fork_ref")"
+    inspect_fork_info "$fork_repo" "$canonical_repo" "$dry_fork_info"
+    fork_exists=false
+    if [[ "$FORK_CHECK_STATE" == "valid" ]]; then
+      fork_exists=true
+    elif [[ "$FORK_CHECK_STATE" == "non_fork" || "$FORK_CHECK_STATE" == "wrong_parent" ]]; then
+      warnings+=("$FORK_CHECK_DETAIL")
+    fi
+
+    if [[ "$dest_exists" == true && "$reconfigure" != true ]]; then
+      warnings+=("destination already exists; pass --reconfigure to update remotes/identity")
+    elif [[ "$dest_exists" != true && "$reconfigure" == true ]]; then
+      warnings+=("destination does not exist; --reconfigure requires an existing checkout")
+    fi
+
+    planned_action="clone"
+    if [[ "$reconfigure" == true ]]; then
+      planned_action="reconfigure"
+    fi
+
+    if [[ "$json_mode" == true ]]; then
+      warnings_json="[]"
+      if ((${#warnings[@]})); then
+        warnings_json="$(json_string_array "${warnings[@]}")"
+      fi
+      printf '{"mode":"contribute","dryRun":true,"repository":%s,"canonical":%s,"host":%s,"group":%s,"destination":%s,"destinationExists":%s,"fork":%s,"forkOwner":%s,"forkExists":%s,"forkStatus":%s,"origin":%s,"upstream":%s,"upstreamPushProtected":%s,"gitName":%s,"gitEmail":%s,"archived":%s,"viewerPermission":%s,"action":%s,"warnings":%s}\n' \
+        "$(json_str "$requested_repo")" \
+        "$(json_str "$canonical_repo")" \
+        "$(json_str "$repo_host")" \
+        "$(json_str_or_null "$group")" \
+        "$(json_str "$destination")" \
+        "$(json_bool "$dest_exists")" \
+        "$(json_str "$fork_repo")" \
+        "$(json_str "$fork_owner")" \
+        "$(json_bool "$fork_exists")" \
+        "$(json_str "$FORK_CHECK_STATE")" \
+        "$(json_str "$origin_url")" \
+        "$(json_str "$upstream_url")" \
+        "$(json_bool "$upstream_push_protected")" \
+        "$(json_str_or_null "$git_name")" \
+        "$(json_str_or_null "$git_email")" \
+        "$(json_bool "$is_archived")" \
+        "$(json_str_or_null "$viewer_permission")" \
+        "$(json_str "$planned_action")" \
+        "$warnings_json"
+      exit 0
+    fi
+
     printf 'mode: contribute\n'
     printf 'upstream: %s\n' "$canonical_repo"
     printf 'fork-owner: %s\n' "$fork_owner"
     printf 'fork: %s\n' "$fork_repo"
+    printf 'fork-status: %s\n' "$FORK_CHECK_STATE"
     if [[ -n "$group" ]]; then
       printf 'group: %s\n' "$group"
     fi
     printf 'destination: %s\n' "$destination"
+    if [[ "$dest_exists" == true ]]; then
+      printf 'destination-status: exists\n'
+    else
+      printf 'destination-status: missing\n'
+    fi
     if [[ "$no_fork" == true ]]; then
       printf 'action: require existing fork %s\n' "$fork_repo"
+    elif [[ "$fork_exists" == true ]]; then
+      printf 'action: reuse existing fork %s\n' "$fork_repo"
     else
       printf 'action: ensure fork %s from %s\n' "$fork_repo" "$canonical_repo"
     fi
@@ -491,55 +2025,194 @@ if [[ "$contribute" == true ]]; then
       printf 'action: clone %s to %s\n' "$fork_repo" "$destination"
     fi
     printf 'origin: %s\n' "$origin_url"
-    printf 'upstream-remote: https://github.com/%s.git\n' "$canonical_repo"
+    printf 'upstream-remote: %s\n' "$upstream_url"
+    if [[ "$upstream_push_protected" == true ]]; then
+      printf 'upstream-push: disabled (no_push)\n'
+    fi
+    printf 'gh-default: upstream (%s)\n' "$canonical_repo"
     if [[ -n "$git_name" ]]; then
       printf 'git user.name: %s\n' "$git_name"
     fi
     if [[ -n "$git_email" ]]; then
       printf 'git user.email: %s\n' "$git_email"
     fi
-    if [[ "$fork_owner" != "$auth_login" ]]; then
+    if ! eq_ci "$fork_owner" "$auth_login"; then
       printf 'fork-target: organization %s via gh repo fork --org\n' "$fork_owner"
+    fi
+    if ((${#warnings[@]})); then
+      for w in "${warnings[@]}"; do
+        printf 'warning: %s\n' "$w"
+      done
     fi
     exit 0
   fi
 
-  if [[ -e "$destination" && "$reconfigure" != true ]]; then
+  if [[ "$is_archived" == "true" && "$force" != true ]]; then
+    die "$canonical_repo is archived and cannot accept contributions (pass --force to proceed anyway)"
+  fi
+
+  if [[ "$json_mode" != true && "$is_fork" != "true" ]] && [[ "$viewer_permission" == "WRITE" || "$viewer_permission" == "MAINTAIN" || "$viewer_permission" == "ADMIN" ]]; then
+    note "you already have $viewer_permission access to $canonical_repo; continuing with fork-based contribution setup"
+  fi
+
+  if [[ "$dest_exists" == true && "$reconfigure" != true ]]; then
     existing_checkout_error "$destination"
   fi
-  if [[ ! -e "$destination" && "$reconfigure" == true ]]; then
+  if [[ "$dest_exists" != true && "$reconfigure" == true ]]; then
     die "--reconfigure requires an existing checkout: $destination"
   fi
 
-  ensure_fork "$canonical_repo" "$fork_owner" "$fork_repo" "$auth_login" "$no_fork"
+  FORK_CREATED=false
+  ensure_fork "$repo_host" "$canonical_repo" "$fork_owner" "$fork_repo" "$resolved_fork_name" "$name" "$auth_login" "$no_fork" "$json_mode"
 
   if [[ "$reconfigure" == true ]]; then
-    configure_contribution_checkout "$destination" "$fork_repo" "$canonical_repo" "$origin_url" "$git_name" "$git_email"
-    printf 'Reconfigured %s for contribution to %s\n' "$destination" "$canonical_repo"
+    configure_contribution_checkout "$destination" "$upstream_url" "$origin_url" "$git_name" "$git_email" "$repo_host"
+    if upstream_push_is_protected "$destination"; then
+      upstream_push_protected=true
+    else
+      upstream_push_protected=false
+    fi
+    write_path_file "$destination"
+    if [[ "$json_mode" == true ]]; then
+      warnings_json="[]"
+      if ((${#warnings[@]})); then
+        warnings_json="$(json_string_array "${warnings[@]}")"
+      fi
+      printf '{"mode":"contribute","dryRun":false,"repository":%s,"canonical":%s,"host":%s,"group":%s,"destination":%s,"fork":%s,"forkOwner":%s,"forkCreated":%s,"origin":%s,"upstream":%s,"upstreamPushProtected":%s,"gitName":%s,"gitEmail":%s,"archived":%s,"viewerPermission":%s,"action":"reconfigured","warnings":%s}\n' \
+        "$(json_str "$requested_repo")" \
+        "$(json_str "$canonical_repo")" \
+        "$(json_str "$repo_host")" \
+        "$(json_str_or_null "$group")" \
+        "$(json_str "$destination")" \
+        "$(json_str "$fork_repo")" \
+        "$(json_str "$fork_owner")" \
+        "$(json_bool "$FORK_CREATED")" \
+        "$(json_str "$origin_url")" \
+        "$(json_str "$upstream_url")" \
+        "$(json_bool "$upstream_push_protected")" \
+        "$(json_str_or_null "$git_name")" \
+        "$(json_str_or_null "$git_email")" \
+        "$(json_bool "$is_archived")" \
+        "$(json_str_or_null "$viewer_permission")" \
+        "$warnings_json"
+    else
+      printf 'Reconfigured %s for contribution to %s\n' "$destination" "$canonical_repo"
+    fi
     exit 0
   fi
 
   mkdir -p "$(dirname "$destination")"
-  cmd=(gh repo clone "$fork_repo" "$destination")
-  if ((${#git_clone_flags[@]})); then
-    cmd+=(-- "${git_clone_flags[@]}")
+  if [[ -n "$ssh_alias" ]]; then
+    cmd=(git clone)
+    if ((${#git_clone_flags[@]})); then
+      cmd+=("${git_clone_flags[@]}")
+    fi
+    cmd+=(-- "$origin_url" "$destination")
+  else
+    fork_clone_ref="$(gh_repo_ref "$repo_host" "$fork_repo")"
+    cmd=(gh repo clone "$fork_clone_ref" "$destination")
+    if ((${#git_clone_flags[@]})); then
+      cmd+=(-- "${git_clone_flags[@]}")
+    fi
   fi
 
-  "${cmd[@]}"
-  configure_contribution_checkout "$destination" "$fork_repo" "$canonical_repo" "$origin_url" "$git_name" "$git_email"
-  printf 'Cloned fork %s to %s\n' "$fork_repo" "$destination"
-  printf 'Configured upstream for %s\n' "$canonical_repo"
+  if [[ "$json_mode" == true ]]; then
+    "${cmd[@]}" >&2
+  else
+    "${cmd[@]}"
+  fi
+  configure_contribution_checkout "$destination" "$upstream_url" "$origin_url" "$git_name" "$git_email" "$repo_host"
+  if upstream_push_is_protected "$destination"; then
+    upstream_push_protected=true
+  else
+    upstream_push_protected=false
+  fi
+  write_path_file "$destination"
+
+  if [[ "$json_mode" == true ]]; then
+    warnings_json="[]"
+    if ((${#warnings[@]})); then
+      warnings_json="$(json_string_array "${warnings[@]}")"
+    fi
+    printf '{"mode":"contribute","dryRun":false,"repository":%s,"canonical":%s,"host":%s,"group":%s,"destination":%s,"fork":%s,"forkOwner":%s,"forkCreated":%s,"origin":%s,"upstream":%s,"upstreamPushProtected":%s,"gitName":%s,"gitEmail":%s,"archived":%s,"viewerPermission":%s,"action":"cloned","warnings":%s}\n' \
+      "$(json_str "$requested_repo")" \
+      "$(json_str "$canonical_repo")" \
+      "$(json_str "$repo_host")" \
+      "$(json_str_or_null "$group")" \
+      "$(json_str "$destination")" \
+      "$(json_str "$fork_repo")" \
+      "$(json_str "$fork_owner")" \
+      "$(json_bool "$FORK_CREATED")" \
+      "$(json_str "$origin_url")" \
+      "$(json_str "$upstream_url")" \
+      "$(json_bool "$upstream_push_protected")" \
+      "$(json_str_or_null "$git_name")" \
+      "$(json_str_or_null "$git_email")" \
+      "$(json_bool "$is_archived")" \
+      "$(json_str_or_null "$viewer_permission")" \
+      "$warnings_json"
+  else
+    printf 'Cloned fork %s to %s\n' "$fork_repo" "$destination"
+    printf 'Configured upstream for %s\n' "$canonical_repo"
+  fi
   exit 0
 fi
 
+# Normal or --oss mode
+mode_label="normal"
+if [[ "$oss_mode" == true ]]; then
+  mode_label="oss"
+fi
+
+if [[ "$is_archived" == "true" ]]; then
+  warnings+=("$canonical_repo is archived (read-only)")
+fi
+if [[ "$oss_mode" != true && "$is_fork" != "true" ]] && [[ "$viewer_permission" == "READ" || "$viewer_permission" == "TRIAGE" ]]; then
+  warnings+=("you have $viewer_permission access to $canonical_repo; consider --oss for external inspection or --contribute for fork-based PRs")
+fi
+
+dest_exists=false
+if [[ -e "$destination" ]]; then
+  dest_exists=true
+fi
+
+clone_ref="$(gh_repo_ref "$repo_host" "$requested_repo")"
+
 if [[ "$dry_run" == true ]]; then
+  if [[ "$json_mode" == true ]]; then
+    warnings_json="[]"
+    if ((${#warnings[@]})); then
+      warnings_json="$(json_string_array "${warnings[@]}")"
+    fi
+    planned_action="clone"
+    if [[ "$dest_exists" == true ]]; then
+      planned_action="exists"
+    fi
+    printf '{"mode":%s,"dryRun":true,"repository":%s,"canonical":%s,"host":%s,"group":%s,"destination":%s,"destinationExists":%s,"archived":%s,"viewerPermission":%s,"action":%s,"warnings":%s}\n' \
+      "$(json_str "$mode_label")" \
+      "$(json_str "$requested_repo")" \
+      "$(json_str "$canonical_repo")" \
+      "$(json_str "$repo_host")" \
+      "$(json_str_or_null "$group")" \
+      "$(json_str "$destination")" \
+      "$(json_bool "$dest_exists")" \
+      "$(json_bool "$is_archived")" \
+      "$(json_str_or_null "$viewer_permission")" \
+      "$(json_str "$planned_action")" \
+      "$warnings_json"
+    exit 0
+  fi
+
   printf 'repository: %s\n' "$requested_repo"
   printf 'canonical:  %s\n' "$canonical_repo"
   if [[ -n "$group" ]]; then
     printf 'group: %s\n' "$group"
   fi
   printf 'destination: %s\n' "$destination"
-  printf 'command: gh repo clone %q %q' "$requested_repo" "$destination"
+  if [[ "$dest_exists" == true ]]; then
+    printf 'destination-status: exists\n'
+  fi
+  printf 'command: gh repo clone %q %q' "$clone_ref" "$destination"
   if ((${#clone_flags[@]})); then
     printf ' %q' "${clone_flags[@]}"
   fi
@@ -551,9 +2224,42 @@ if [[ "$dry_run" == true ]]; then
   exit 0
 fi
 
+if [[ "$json_mode" != true ]]; then
+  if [[ "$is_archived" == "true" ]]; then
+    warn "$canonical_repo is archived (read-only)"
+  fi
+  if [[ "$oss_mode" != true && "$is_fork" != "true" ]] && [[ "$viewer_permission" == "READ" || "$viewer_permission" == "TRIAGE" ]]; then
+    note "you have $viewer_permission access to $canonical_repo; consider --oss for external inspection or --contribute for fork-based PRs"
+  fi
+fi
+
+if [[ "$dest_exists" == true ]]; then
+  check_existing_non_contribute_checkout "$destination" "$repo_host" "$requested_repo"
+  write_path_file "$destination"
+  if [[ "$json_mode" == true ]]; then
+    warnings_json="[]"
+    if ((${#warnings[@]})); then
+      warnings_json="$(json_string_array "${warnings[@]}")"
+    fi
+    printf '{"mode":%s,"dryRun":false,"repository":%s,"canonical":%s,"host":%s,"group":%s,"destination":%s,"alreadyExists":true,"archived":%s,"viewerPermission":%s,"action":"noop","warnings":%s}\n' \
+      "$(json_str "$mode_label")" \
+      "$(json_str "$requested_repo")" \
+      "$(json_str "$canonical_repo")" \
+      "$(json_str "$repo_host")" \
+      "$(json_str_or_null "$group")" \
+      "$(json_str "$destination")" \
+      "$(json_bool "$is_archived")" \
+      "$(json_str_or_null "$viewer_permission")" \
+      "$warnings_json"
+  else
+    printf 'Already cloned %s at %s\n' "$requested_repo" "$destination"
+  fi
+  exit 0
+fi
+
 mkdir -p "$(dirname "$destination")"
 
-cmd=(gh repo clone "$requested_repo" "$destination")
+cmd=(gh repo clone "$clone_ref" "$destination")
 if ((${#clone_flags[@]})); then
   cmd+=("${clone_flags[@]}")
 fi
@@ -561,7 +2267,45 @@ if ((${#git_clone_flags[@]})); then
   cmd+=(-- "${git_clone_flags[@]}")
 fi
 
-"${cmd[@]}"
+if [[ "$json_mode" == true ]]; then
+  "${cmd[@]}" >&2
+else
+  "${cmd[@]}"
+fi
+
+if git -C "$destination" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+  if [[ "$oss_mode" == true ]]; then
+    git -C "$destination" config smart-clone.mode oss
+  else
+    git -C "$destination" config smart-clone.mode first-party
+  fi
+  git -C "$destination" config smart-clone.host "$repo_host"
+  if ! eq_ci "$canonical_repo" "$requested_repo"; then
+    git -C "$destination" config smart-clone.canonical "$canonical_repo"
+    git -C "$destination" config smart-clone.origin "$requested_repo"
+  fi
+fi
+
+write_path_file "$destination"
+
+if [[ "$json_mode" == true ]]; then
+  warnings_json="[]"
+  if ((${#warnings[@]})); then
+    warnings_json="$(json_string_array "${warnings[@]}")"
+  fi
+  printf '{"mode":%s,"dryRun":false,"repository":%s,"canonical":%s,"host":%s,"group":%s,"destination":%s,"alreadyExists":false,"archived":%s,"viewerPermission":%s,"action":"cloned","warnings":%s}\n' \
+    "$(json_str "$mode_label")" \
+    "$(json_str "$requested_repo")" \
+    "$(json_str "$canonical_repo")" \
+    "$(json_str "$repo_host")" \
+    "$(json_str_or_null "$group")" \
+    "$(json_str "$destination")" \
+    "$(json_bool "$is_archived")" \
+    "$(json_str_or_null "$viewer_permission")" \
+    "$warnings_json"
+  exit 0
+fi
+
 printf 'Cloned %s to %s\n' "$requested_repo" "$destination"
 if [[ "$canonical_repo" != "$requested_repo" ]]; then
   printf 'Placed under upstream project identity: %s\n' "$canonical_repo"
