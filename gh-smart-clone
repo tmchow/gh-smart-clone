@@ -419,6 +419,9 @@ configure_contribution_checkout() {
 
   git -C "$dest" config smart-clone.mode contribute
   git -C "$dest" config smart-clone.host "$host"
+  if [[ -n "${canonical_repo:-}" ]]; then
+    git -C "$dest" config smart-clone.canonical "$canonical_repo"
+  fi
 
   if [[ -n "$git_name" ]]; then
     git -C "$dest" config user.name "$git_name"
@@ -685,7 +688,7 @@ scan_repos_under() {
     [[ -d "$entry" ]] || continue
     base="$(basename "$entry")"
     [[ "$base" != ".git" ]] || continue
-    if [[ -n "$skip_dir" && "$entry" == "$skip_dir" ]]; then
+    if [[ -n "$skip_dir" ]] && { [[ "$entry" == "$skip_dir" ]] || [[ "$entry" -ef "$skip_dir" ]]; }; then
       continue
     fi
     if [[ -e "$entry/.git" ]]; then
@@ -724,9 +727,10 @@ parse_relative_layout() {
 }
 
 # Inspect a single local git repo checkout (offline, read-only).
-# Sets: INFO_WORKSPACE, INFO_MODE, INFO_OWNER, INFO_GROUP, INFO_REPO,
-#       INFO_ORIGIN, INFO_UPSTREAM, INFO_ORIGIN_HOST, INFO_UPSTREAM_HOST,
-#       INFO_ORIGIN_SLUG, INFO_UPSTREAM_SLUG, INFO_CANONICAL, INFO_RECORDED_HOST
+# Sets: INFO_WORKSPACE, INFO_MODE, INFO_RECORDED_MODE, INFO_OWNER, INFO_GROUP,
+#       INFO_REPO, INFO_ORIGIN, INFO_UPSTREAM, INFO_ORIGIN_HOST,
+#       INFO_UPSTREAM_HOST, INFO_ORIGIN_SLUG, INFO_UPSTREAM_SLUG,
+#       INFO_CANONICAL, INFO_RECORDED_HOST, INFO_RECORDED_CANONICAL
 inspect_local_repo() {
   local root="$1"
   local workspace="$2"
@@ -741,6 +745,8 @@ inspect_local_repo() {
   INFO_ORIGIN="$(git -C "$repo_path" config --get remote.origin.url 2>/dev/null || true)"
   INFO_UPSTREAM="$(git -C "$repo_path" config --get remote.upstream.url 2>/dev/null || true)"
   INFO_RECORDED_HOST="$(git -C "$repo_path" config --local --get smart-clone.host 2>/dev/null || true)"
+  INFO_RECORDED_CANONICAL="$(git -C "$repo_path" config --local --get smart-clone.canonical 2>/dev/null || true)"
+  INFO_RECORDED_MODE="$(git -C "$repo_path" config --local --get smart-clone.mode 2>/dev/null || true)"
 
   INFO_ORIGIN_HOST=""
   INFO_UPSTREAM_HOST=""
@@ -758,6 +764,8 @@ inspect_local_repo() {
 
   if [[ -n "$INFO_UPSTREAM_SLUG" ]]; then
     INFO_CANONICAL="$INFO_UPSTREAM_SLUG"
+  elif [[ -n "$INFO_RECORDED_CANONICAL" ]]; then
+    INFO_CANONICAL="$INFO_RECORDED_CANONICAL"
   elif [[ -n "$INFO_ORIGIN_SLUG" ]]; then
     INFO_CANONICAL="$INFO_ORIGIN_SLUG"
   elif [[ -n "$INFO_OWNER" && -n "$INFO_REPO" ]]; then
@@ -766,11 +774,9 @@ inspect_local_repo() {
     INFO_CANONICAL="$INFO_REPO"
   fi
 
-  local recorded_mode
-  recorded_mode="$(git -C "$repo_path" config --local --get smart-clone.mode 2>/dev/null || true)"
-  case "$recorded_mode" in
+  case "$INFO_RECORDED_MODE" in
     contribute|oss|first-party)
-      INFO_MODE="$recorded_mode"
+      INFO_MODE="$INFO_RECORDED_MODE"
       ;;
     *)
       if [[ "$workspace" == "oss" ]]; then
@@ -1032,11 +1038,13 @@ cmd_locate() {
         eff_origin_host="${INFO_RECORDED_HOST:-${INFO_UPSTREAM_HOST:-github.com}}"
       fi
       eff_upstream_host="${INFO_UPSTREAM_HOST:-$INFO_RECORDED_HOST}"
+      local eff_recorded_host="${INFO_RECORDED_HOST:-$eff_origin_host}"
 
       matched=false
       if [[ "$target" == */* ]]; then
         if { [[ -n "$INFO_UPSTREAM_SLUG" && -n "$eff_upstream_host" ]] && eq_ci "$eff_upstream_host" "$q_host" && eq_ci "$INFO_UPSTREAM_SLUG" "$target"; } || \
-           { [[ -n "$INFO_ORIGIN_SLUG" && -n "$eff_origin_host" ]] && eq_ci "$eff_origin_host" "$q_host" && eq_ci "$INFO_ORIGIN_SLUG" "$target"; } || \
+           { [[ -n "$INFO_ORIGIN_SLUG" ]] && { { [[ -n "$eff_origin_host" ]] && eq_ci "$eff_origin_host" "$q_host"; } || { [[ -n "$INFO_ORIGIN_HOST" ]] && eq_ci "$INFO_ORIGIN_HOST" "$q_host"; }; } && eq_ci "$INFO_ORIGIN_SLUG" "$target"; } || \
+           { [[ -n "$INFO_RECORDED_CANONICAL" && -n "$eff_recorded_host" ]] && eq_ci "$eff_recorded_host" "$q_host" && eq_ci "$INFO_RECORDED_CANONICAL" "$target"; } || \
            { [[ -z "$INFO_ORIGIN_SLUG" && -z "$INFO_UPSTREAM_SLUG" && -n "$path_slug" ]] && eq_ci "$path_slug" "$target"; }; then
           matched=true
         fi
@@ -1152,17 +1160,23 @@ audit_repo() {
     if [[ -n "$INFO_GROUP" ]]; then
       target_dir="$root/$canon_owner/$INFO_GROUP/$canon_repo"
     fi
-    local q_target_dir
+    local q_target_dir q_target_parent move_fix
     q_target_dir="$(shell_quote "$target_dir")"
+    q_target_parent="$(shell_quote "$(dirname "$target_dir")")"
+    if [[ -e "$target_dir" ]]; then
+      move_fix="destination $q_target_dir already exists; reconcile checkouts before removing $q_repo_path"
+    else
+      move_fix="mkdir -p $q_target_parent && mv $q_repo_path $q_target_dir"
+    fi
     if ! eq_ci "$INFO_OWNER/$INFO_REPO" "$canon_owner/$canon_repo"; then
       if [[ -n "$INFO_UPSTREAM_SLUG" && -n "$INFO_ORIGIN_SLUG" ]] && eq_ci "$INFO_OWNER/$INFO_REPO" "$INFO_ORIGIN_SLUG"; then
         AUDIT_FINDING_CODES+=("fork-path-mismatch")
         AUDIT_FINDING_MSGS+=("fork is placed under fork owner ($INFO_OWNER/$INFO_REPO) instead of upstream ($INFO_UPSTREAM_SLUG)")
-        AUDIT_FINDING_FIXES+=("mv $q_repo_path $q_target_dir")
+        AUDIT_FINDING_FIXES+=("$move_fix")
       else
         AUDIT_FINDING_CODES+=("path-mismatch")
         AUDIT_FINDING_MSGS+=("path identity ($INFO_OWNER/$INFO_REPO) does not match canonical remote ($INFO_CANONICAL)")
-        AUDIT_FINDING_FIXES+=("mv $q_repo_path $q_target_dir")
+        AUDIT_FINDING_FIXES+=("$move_fix")
       fi
     fi
   fi
@@ -1176,6 +1190,13 @@ audit_repo() {
       AUDIT_FINDING_MSGS+=("gh default repository is not set to upstream")
       AUDIT_FINDING_FIXES+=("(cd $q_repo_path && gh repo set-default upstream)")
     fi
+  fi
+
+  # 3b. Pre-v0.5 oss/ checkout with upstream remote and no recorded smart-clone.mode
+  if [[ "$ws" == "oss" && -n "$INFO_UPSTREAM" && -z "$INFO_RECORDED_MODE" ]]; then
+    AUDIT_FINDING_CODES+=("untracked-oss-mode")
+    AUDIT_FINDING_MSGS+=("oss checkout has an upstream remote without smart-clone.mode (pre-v0.5 checkout); record whether it is inspection or contribution")
+    AUDIT_FINDING_FIXES+=("git -C $q_repo_path config smart-clone.mode oss # or run gh smart-clone --contribute --reconfigure $(shell_quote "${INFO_UPSTREAM_SLUG:-$INFO_CANONICAL}")")
   fi
 
   # 4. Contribution checkout checks (explicitly recorded contribution mode)
@@ -2204,6 +2225,7 @@ if git -C "$destination" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
     git -C "$destination" config smart-clone.mode first-party
   fi
   git -C "$destination" config smart-clone.host "$repo_host"
+  git -C "$destination" config smart-clone.canonical "$canonical_repo"
 fi
 
 write_path_file "$destination"

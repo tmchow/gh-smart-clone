@@ -1144,6 +1144,71 @@ test_oss_inspection_fork_is_not_treated_as_contribute() {
   teardown
 }
 
+test_symlinked_oss_root_is_not_scanned_twice() {
+  setup
+  mkdir -p "$tmpdir/home/Code" "$tmpdir/external-oss"
+  ln -s "$tmpdir/external-oss" "$tmpdir/home/Code/oss"
+
+  run_ext tmchow/foo >/dev/null
+  run_ext --oss stablyai/orca >/dev/null
+
+  local list_out count_orca
+  list_out="$(run_ext list)"
+  count_orca="$(printf '%s\n' "$list_out" | grep -c 'stablyai/orca')"
+  assert_eq "1" "$count_orca" "symlinked oss root is not scanned twice by list"
+  assert_not_contains "$list_out" "first-party  stablyai/orca" "symlinked oss repo is not misclassified as first-party"
+  teardown
+}
+
+test_locate_finds_ssh_alias_url_and_no_upstream_fork() {
+  setup
+  # 1. Fork cloned with --no-upstream (no upstream remote, placed at stablyai/orca)
+  run_ext --no-upstream tmchow/orca >/dev/null
+  local loc_upstream
+  loc_upstream="$(run_ext locate stablyai/orca)"
+  assert_eq "$tmpdir/home/Code/stablyai/orca" "$loc_upstream" "locate finds fork by upstream slug even when cloned with --no-upstream"
+
+  # 2. SSH alias URL pasted directly into locate
+  git config --file "$tmpdir/gitconfig" smart-clone.sshAlias github.com-work
+  GIT_CONFIG_GLOBAL="$tmpdir/gitconfig" GH_FAKE_FORK_EXISTS=1 run_ext --contribute anthropics/claude-code >/dev/null
+  local loc_ssh
+  loc_ssh="$(GIT_CONFIG_GLOBAL="$tmpdir/gitconfig" run_ext locate git@github.com-work:tmchow/claude-code.git)"
+  assert_eq "$tmpdir/home/Code/oss/anthropics/claude-code" "$loc_ssh" "locate matches pasted SSH alias URL"
+  teardown
+}
+
+test_doctor_move_repair_handles_occupied_dest_and_legacy_oss_mode() {
+  setup
+  # Occupied destination must not suggest bare mv into existing checkout
+  local canonical="$tmpdir/home/Code/oss/anthropics/claude-code"
+  local misplaced="$tmpdir/home/Code/oss/tmchow/claude-code"
+  mkdir -p "$canonical" "$misplaced"
+  git -C "$canonical" init -q
+  git -C "$canonical" remote add origin https://github.com/anthropics/claude-code.git
+  git -C "$canonical" config smart-clone.mode oss
+
+  git -C "$misplaced" init -q
+  git -C "$misplaced" remote add origin https://github.com/tmchow/claude-code.git
+  git -C "$misplaced" remote add upstream https://github.com/anthropics/claude-code.git
+  git -C "$misplaced" config remote.upstream.gh-resolved base
+  # Intentionally omit smart-clone.mode to simulate a pre-v0.5 oss/ checkout with upstream
+
+  local status stdout
+  status="$(run_ext_with_status doctor "$misplaced")"
+  stdout="$(cat "$tmpdir/stdout")"
+  assert_eq "1" "$status" "doctor flags misplaced legacy oss checkout"
+  assert_contains "$stdout" "already exists; reconcile checkouts" "doctor refuses mv into occupied canonical destination"
+  assert_not_contains "$stdout" "mv " "occupied destination repair does not suggest mv"
+  assert_contains "$stdout" "[untracked-oss-mode]" "doctor flags pre-v0.5 oss checkout with upstream and no smart-clone.mode"
+
+  # When destination is free, repair includes mkdir -p before mv
+  rm -rf "$canonical"
+  status="$(run_ext_with_status doctor "$misplaced")"
+  stdout="$(cat "$tmpdir/stdout")"
+  assert_contains "$stdout" "mkdir -p " "free destination move repair creates missing parent folders"
+  teardown
+}
+
 test_init_emits_valid_shell_wrappers() {
   setup
   local bash_out zsh_out fish_out custom_out status
@@ -1237,6 +1302,9 @@ tests=(
   test_scan_finds_hidden_and_deeply_nested_checkouts
   test_doctor_handles_relative_roots_spaces_and_preserves_settings
   test_oss_inspection_fork_is_not_treated_as_contribute
+  test_symlinked_oss_root_is_not_scanned_twice
+  test_locate_finds_ssh_alias_url_and_no_upstream_fork
+  test_doctor_move_repair_handles_occupied_dest_and_legacy_oss_mode
   test_init_emits_valid_shell_wrappers
 )
 
