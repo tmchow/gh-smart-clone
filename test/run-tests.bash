@@ -62,7 +62,7 @@ fi
 
 if [[ "${1:-}" == "repo" && "${2:-}" == "view" ]]; then
   if [[ -n "${GH_FAKE_LOG:-}" ]]; then
-    printf 'gh %s\n' "$*" >>"$GH_FAKE_LOG"
+    printf 'gh %s [GH_HOST=%s]\n' "$*" "${GH_HOST:-}" >>"$GH_FAKE_LOG"
   fi
   repo="$3"
   perm="${GH_FAKE_PERMISSION:-READ}"
@@ -70,6 +70,9 @@ if [[ "${1:-}" == "repo" && "${2:-}" == "view" ]]; then
   case "$repo" in
     tmchow/foo)
       printf 'tmchow/foo|false||ADMIN|%s\n' "$archived"
+      ;;
+    alice/alice)
+      printf 'alice/alice|false||ADMIN|%s\n' "$archived"
       ;;
     tmchow/.github)
       printf 'tmchow/.github|false||ADMIN|%s\n' "$archived"
@@ -81,7 +84,7 @@ if [[ "${1:-}" == "repo" && "${2:-}" == "view" ]]; then
       printf 'EveryInc/compound-engineering-plugin|false||READ|%s\n' "$archived"
       ;;
     tmchow/orca)
-      printf 'tmchow/orca|true|stablyai/orca|ADMIN|%s\n' "$archived"
+      printf 'tmchow/orca|true|stablyai/orca|ADMIN|%s\n' "${GH_FAKE_FORK_ARCHIVED:-false}"
       ;;
     stablyai/orca)
       printf 'stablyai/orca|false||%s|%s\n' "$perm" "$archived"
@@ -1238,6 +1241,142 @@ test_repointed_origin_is_not_masked_by_saved_canonical() {
   teardown
 }
 
+test_url_normalization_owner_equals_repo_and_at_in_path() {
+  setup
+  local out_profile out_scoped
+  out_profile="$(run_ext --print-path https://github.com/alice/alice)"
+  out_scoped="$(run_ext --oss --print-path https://github.com/acme/widget/blob/main/src/@scope/file.ts)"
+  assert_eq "$tmpdir/home/Code/alice/alice" "$out_profile" "owner==repo profile repo URL normalizes cleanly"
+  assert_eq "$tmpdir/home/Code/oss/acme/widget" "$out_scoped" "@ in URL path does not corrupt parsed host or slug"
+  teardown
+}
+
+test_explicit_github_url_overrides_enterprise_gh_host() {
+  setup
+  local log
+  GH_HOST=ghe.corp.example run_ext --print-path https://github.com/acme/widget >/dev/null
+  log="$(cat "$tmpdir/gh.log")"
+  assert_contains "$log" "[GH_HOST=github.com]" "explicit github.com URL pins GH_HOST to github.com"
+  teardown
+}
+
+test_contribute_fork_input_checks_parent_archive_status() {
+  setup
+  local status stderr
+  status="$(GH_FAKE_ARCHIVED=true GH_FAKE_FORK_ARCHIVED=false run_ext_with_status --contribute tmchow/orca)"
+  stderr="$(cat "$tmpdir/stderr")"
+  assert_eq "1" "$status" "contribute on active fork of archived parent refuses without --force"
+  assert_contains "$stderr" "stablyai/orca is archived" "archived error names the upstream parent"
+  teardown
+}
+
+test_multi_pushurl_protection_optout_and_audit() {
+  setup
+  local dest pushurls doc_status doc_out
+  dest="$tmpdir/home/Code/oss/anthropics/claude-code"
+  GH_FAKE_FORK_EXISTS=1 run_ext --contribute anthropics/claude-code >/dev/null
+
+  # Add a real push URL BEFORE no_push so --get would see no_push but git would still push
+  git -C "$dest" config --unset-all remote.upstream.pushurl
+  git -C "$dest" config --add remote.upstream.pushurl https://github.com/anthropics/claude-code.git
+  git -C "$dest" config --add remote.upstream.pushurl no_push
+
+  doc_status="$(run_ext_with_status doctor "$dest")"
+  doc_out="$(cat "$tmpdir/stdout")"
+  assert_eq "1" "$doc_status" "doctor detects unprotected upstream when another pushurl precedes no_push"
+  assert_contains "$doc_out" "[upstream-push-unprotected]" "doctor reports upstream-push-unprotected for multi-pushurl"
+  assert_contains "$doc_out" "--replace-all remote.upstream.pushurl no_push" "doctor suggests replace-all fix"
+
+  # Opting out removes ONLY no_push and preserves the custom pushurl
+  git config --file "$tmpdir/gitconfig" smart-clone.protectUpstreamPush false
+  GIT_CONFIG_GLOBAL="$tmpdir/gitconfig" GH_FAKE_FORK_EXISTS=1 run_ext --contribute --reconfigure anthropics/claude-code >/dev/null
+  pushurls="$(git -C "$dest" config --get-all remote.upstream.pushurl)"
+  assert_eq "https://github.com/anthropics/claude-code.git" "$pushurls" "opt-out removes only no_push and preserves custom pushurl"
+
+  # Re-enabling protection replaces all pushurls cleanly without failing
+  git -C "$dest" config --add remote.upstream.pushurl https://example.com/mirror.git
+  GH_FAKE_FORK_EXISTS=1 run_ext --contribute --reconfigure anthropics/claude-code >/dev/null
+  pushurls="$(git -C "$dest" config --get-all remote.upstream.pushurl)"
+  assert_eq "no_push" "$pushurls" "reconfigure with protection replaces all upstream pushurls with single no_push"
+  teardown
+}
+
+test_nested_subdir_inside_ancestor_repo_is_not_treated_as_checkout() {
+  setup
+  # Create an ancestor git repo at ~/Code/tmchow with matching origin
+  mkdir -p "$tmpdir/home/Code/tmchow/foo"
+  git -C "$tmpdir/home/Code/tmchow" init -q
+  git -C "$tmpdir/home/Code/tmchow" remote add origin https://github.com/tmchow/foo.git
+
+  local status stderr
+  status="$(run_ext_with_status tmchow/foo)"
+  stderr="$(cat "$tmpdir/stderr")"
+  assert_eq "1" "$status" "nested subdir inside ancestor git repo is rejected as not a git repo root"
+  assert_contains "$stderr" "not a git repository" "nested subdir failure is explicit"
+  teardown
+}
+
+test_locate_does_not_write_path_file_on_ambiguous_multi_match() {
+  setup
+  run_ext stablyai/orca >/dev/null
+  run_ext --oss stablyai/orca >/dev/null
+
+  local path_file="$tmpdir/path.out"
+  : >"$path_file"
+  GH_SMART_CLONE_PATH_FILE="$path_file" run_ext locate stablyai/orca >/dev/null
+  assert_eq "" "$(cat "$path_file")" "locate leaves path file empty when multiple checkouts match"
+  teardown
+}
+
+test_doctor_flags_missing_upstream_on_contribute_and_json_includes_fetch_warning() {
+  setup
+  local dest="$tmpdir/home/Code/oss/anthropics/claude-code"
+  GH_FAKE_FORK_EXISTS=1 run_ext --contribute anthropics/claude-code >/dev/null
+
+  # Remove upstream remote on recorded contribute checkout
+  git -C "$dest" remote remove upstream
+  local doc_status doc_out
+  doc_status="$(run_ext_with_status doctor "$dest")"
+  doc_out="$(cat "$tmpdir/stdout")"
+  assert_eq "1" "$doc_status" "doctor fails when contribute checkout loses upstream remote"
+  assert_contains "$doc_out" "[missing-upstream]" "doctor flags missing-upstream explicitly"
+  assert_not_contains "$doc_out" "[path-mismatch]" "doctor does not suggest moving checkout to fork owner when upstream is missing"
+
+  # Failed upstream fetch is surfaced in --json warnings
+  local json_out
+  json_out="$(GH_FAKE_FORK_EXISTS=1 run_ext --contribute --reconfigure --json --prefix "$tmpdir/home/Code" anthropics/claude-code 2>/dev/null || true)"
+  assert_valid_json "$json_out" "reconfigure --json stays valid JSON"
+
+  # Simulate unreachable upstream by overriding remotes redirect to an empty dir
+  local empty_remotes="$tmpdir/empty-remotes"
+  mkdir -p "$empty_remotes"
+  json_out="$(PATH="$tmpdir/bin:$PATH" HOME="$tmpdir/home" GH_FAKE_LOG="$tmpdir/gh.log" GH_FAKE_STATE="$tmpdir/state" GH_FAKE_FORK_EXISTS=1 \
+    GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="url.$empty_remotes/.insteadOf" GIT_CONFIG_VALUE_0="https://github.com/" \
+    "$EXT" --contribute --reconfigure --json anthropics/claude-code 2>/dev/null)"
+  assert_valid_json "$json_out" "json output with fetch warning is valid JSON"
+  assert_contains "$json_out" "could not fetch upstream" "json warnings include failed upstream fetch"
+  teardown
+}
+
+test_scan_skips_directory_symlink_cycles_and_init_uses_command_gh() {
+  setup
+  run_ext tmchow/foo >/dev/null
+  ln -s "$tmpdir/home/Code" "$tmpdir/home/Code/tmchow/loop-link"
+
+  local list_out count_foo bash_init zsh_init fish_init
+  list_out="$(run_ext list)"
+  count_foo="$(printf '%s\n' "$list_out" | grep -c 'tmchow/foo')"
+  assert_eq "1" "$count_foo" "scanner skips directory symlinks without looping or duplicating repos"
+
+  bash_init="$(run_ext init --cmd gh bash)"
+  zsh_init="$(run_ext init --cmd gh zsh)"
+  fish_init="$(run_ext init --cmd gh fish)"
+  assert_contains "$bash_init" "command gh smart-clone" "bash init wrapper uses command gh to avoid recursion"
+  assert_contains "$zsh_init" "command gh smart-clone" "zsh init wrapper uses command gh to avoid recursion"
+  assert_contains "$fish_init" "command gh smart-clone" "fish init wrapper uses command gh to avoid recursion"
+  teardown
+}
+
 test_init_emits_valid_shell_wrappers() {
   setup
   local bash_out zsh_out fish_out custom_out status
@@ -1335,6 +1474,14 @@ tests=(
   test_locate_finds_ssh_alias_url_and_no_upstream_fork
   test_doctor_move_repair_handles_occupied_dest_and_legacy_oss_mode
   test_repointed_origin_is_not_masked_by_saved_canonical
+  test_url_normalization_owner_equals_repo_and_at_in_path
+  test_explicit_github_url_overrides_enterprise_gh_host
+  test_contribute_fork_input_checks_parent_archive_status
+  test_multi_pushurl_protection_optout_and_audit
+  test_nested_subdir_inside_ancestor_repo_is_not_treated_as_checkout
+  test_locate_does_not_write_path_file_on_ambiguous_multi_match
+  test_doctor_flags_missing_upstream_on_contribute_and_json_includes_fetch_warning
+  test_scan_skips_directory_symlink_cycles_and_init_uses_command_gh
   test_init_emits_valid_shell_wrappers
 )
 

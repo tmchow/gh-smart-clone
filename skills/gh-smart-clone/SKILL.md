@@ -107,7 +107,7 @@ When promoting an existing `--oss` inspection checkout into a contribution check
 gh smart-clone --contribute --reconfigure OWNER/REPO
 ```
 
-Preview with `--contribute --dry-run OWNER/REPO` (or `--json`) first when unsure; `--dry-run` checks local existence and fork state without mutating GitHub or disk.
+Preview with `--contribute --dry-run OWNER/REPO` (add `--json` for structured output) first when unsure; `--dry-run` checks local existence and fork state without mutating GitHub or disk, whereas `--json` alone only changes output formatting.
 
 ### Grouping Related Repos
 
